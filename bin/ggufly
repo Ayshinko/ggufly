@@ -1,0 +1,2328 @@
+#!/usr/bin/env bash
+
+set -uo pipefail
+umask 077
+VERSION=1.0.0-dev
+
+# ── Color support ─────────────────────────────────
+if [ -n "${NO_COLOR:-}" ] || ! [ -t 1 ]; then
+    C_RESET="" C_BOLD="" C_DIM="" C_CYAN="" C_GREEN="" C_YELLOW="" C_RED="" C_MAGENTA="" C_GRAY="" C_BLUE="" C_WHITE=""
+else
+    if [[ "${COLORTERM:-}" =~ (truecolor|24bit) ]] || [[ "$TERM" == *-direct ]]; then
+        C_RESET="\e[0m" C_BOLD="\e[1m" C_DIM="\e[2m"
+        C_CYAN="\e[38;2;0;200;255m" C_GREEN="\e[38;2;0;220;130m" C_YELLOW="\e[38;2;255;200;50m"
+        C_RED="\e[38;2;255;80;80m" C_MAGENTA="\e[38;2;200;100;255m" C_GRAY="\e[38;2;140;140;150m"
+        C_BLUE="\e[38;2;80;160;255m" C_WHITE="\e[38;2;220;220;225m"
+    else
+        C_RESET="\e[0m" C_BOLD="\e[1m" C_DIM="\e[2m"
+        C_CYAN="\e[36m" C_GREEN="\e[32m" C_YELLOW="\e[33m" C_RED="\e[31m"
+        C_MAGENTA="\e[35m" C_GRAY="\e[90m" C_BLUE="\e[34m" C_WHITE="\e[97m"
+    fi
+fi
+
+# ── Terminal width ────────────────────────────────
+stty_output=$(stty size 2>/dev/null || true)
+TERM_COLS="${stty_output##* }"
+TERM_ROWS="${stty_output%% *}"
+TERM_COLS="${TERM_COLS:-80}"
+TERM_ROWS="${TERM_ROWS:-24}"
+
+# ── Styled helpers ────────────────────────────────
+style() { local color="$1" text="$2" bold=; [ "${3:-}" = bold ] && bold="$C_BOLD"; printf '%b%s%b' "$bold$color" "$text" "$C_RESET"; }
+
+status_color() {
+    local status="$1"
+    case "$status" in
+        *RUNNING*|*READY*|*succeeded*)   printf '%s' "$C_GREEN" ;;
+        *LOADING*|*UNHEALTHY*)           printf '%s' "$C_CYAN" ;;
+        *STOPPED*|*STALE*|*no\ healthy*) printf '%s' "$C_GRAY"  ;;
+        *EXTERNAL*|*WARNING*|*failed*)   printf '%s' "$C_YELLOW" ;;
+        installed:*|*installed*)         printf '%s' "$C_GREEN" ;;
+        *missing*|*not*)                 printf '%s' "$C_YELLOW" ;;
+        *ERROR*)                         printf '%s' "$C_RED" ;;
+        *)                               printf '%s' "$C_WHITE" ;;
+    esac
+}
+
+colored_status() {
+    local status="$1" color
+    color=$(status_color "$status")
+    printf '%b%s%b' "$color$C_BOLD" "$status" "$C_RESET"
+}
+
+sep() {
+    local cols="${1:-$TERM_COLS}"
+    cols="${cols:-80}"
+    if ! [[ "$cols" =~ ^[0-9]+$ ]]; then cols=80; fi
+    [ "$cols" -gt 120 ] && cols=120
+    [ "$cols" -lt 8 ] && cols=80
+    local character='-' line
+    case "${LC_ALL:-${LC_CTYPE:-${LANG:-C}}}" in
+        *[Uu][Tt][Ff]-8*|*[Uu][Tt][Ff]8*) character='━' ;;
+    esac
+    printf -v line '%*s' "$cols" ''
+    printf '%s\n' "${line// /$character}"
+}
+
+# ── Paths ────────────────────────────────────────
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/ggufly"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/ggufly"
+MODEL_PROFILE_DIR="$CONFIG_DIR/model-profiles"
+CONFIG="$CONFIG_DIR/config.env"
+PIDFILE="$STATE_DIR/server.pid"
+LOGFILE="$STATE_DIR/server.log"
+
+mkdir -p "$CONFIG_DIR" "$STATE_DIR" "$MODEL_PROFILE_DIR"
+
+DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+BACKENDS_DIR="$DATA_HOME/ggufly/backends"
+
+# ── PMM legacy migration: import existing data on first run ──
+PMM_LEGACY_CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/prism-model-manager"
+if [ ! -f "$CONFIG" ] && [ -d "$PMM_LEGACY_CONFIG" ]; then
+    mkdir -p "$CONFIG_DIR"
+    # Copy GGUF-era settings (runtimes, model profiles, config)
+    if [ -d "$PMM_LEGACY_CONFIG/runtimes" ]; then
+        cp -a "$PMM_LEGACY_CONFIG/runtimes"/*.conf "$CONFIG_DIR/runtimes/" 2>/dev/null || true
+    fi
+    if [ -d "$PMM_LEGACY_CONFIG/model-profiles" ]; then
+        cp -a "$PMM_LEGACY_CONFIG/model-profiles"/*.env "$MODEL_PROFILE_DIR/" 2>/dev/null || true
+    fi
+    if [ -f "$PMM_LEGACY_CONFIG/config.env" ]; then
+        cp -a "$PMM_LEGACY_CONFIG/config.env" "$CONFIG" 2>/dev/null || true
+    fi
+    # Update runtime paths from legacy to new XDG paths in copied configs
+    for f in "$CONFIG_DIR/runtimes/"*.conf; do
+        [ -f "$f" ] || continue
+        sed -i 's|/prism-model-manager/|/ggufly/|g' "$f" 2>/dev/null || true
+    done
+fi
+
+# ── Script references ──────────────────────────
+SCRIPT_DIR=$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
+RUNTIME_REGISTRY="$SCRIPT_DIR/ggufly-runtime-registry.sh"
+BACKEND_MANAGER="$SCRIPT_DIR/ggufly-runtime-manager"
+MODEL_DETECT_PY="$SCRIPT_DIR/ggufly-model-detect.py"
+
+# ── Default settings ──────────────────────────
+MODEL_ROOT="/mnt/Storage/Model"
+SERVER_BIN=""
+BENCH_BIN=""
+
+HOST="127.0.0.1"
+PORT="8080"
+
+CTX="4096"
+NGL="99"
+FLASH="on"
+BATCH="512"
+UBATCH="128"
+PARALLEL="1"
+
+TEMP="1.0"
+TOP_P="0.95"
+TOP_K="20"
+MIN_P="0"
+
+CACHE_K="f16"
+CACHE_V="f16"
+
+REASONING_BUDGET="-1"
+MAX_OUTPUT_TOKENS="-1"
+VISION="off"
+MMPROJ_PATH=""
+VISION_ARG_MODE=""
+MTP="off"
+MTP_MODE="draft-mtp"
+MTP_DRAFT_MAX="3"
+MTP_DRAFT_FLAG="--spec-draft-n-max"
+STARTUP_TIMEOUT="180"
+
+LORA_ENABLED="off"
+LORA_SCALE="2"
+LORA_PATH=""
+
+CURRENT_MODEL=""
+RUNTIME_ID=""        # Persisted runtime selection per model
+RUNTIME_RECOMMENDED="" # Read-only recommendation
+
+# ── Source runtime registry ──────────────────────
+if [ -x "$RUNTIME_REGISTRY" ]; then
+    source "$RUNTIME_REGISTRY"
+    runtime_registry_init_builtin 2>/dev/null || true
+fi
+
+# ── Input handling ────────────────────────────
+valid_input_value() {
+    local name="$1" value="$2"
+    [[ "$value" != *$'\n'* && "$value" != *$'\r'* && "$value" != *'Usage:'* && "$value" != *'Prompt for some input'* && "$value" != *'Flags:'* ]] || return 1
+    case "$name" in
+        REASONING_BUDGET|MAX_OUTPUT_TOKENS) [[ "$value" =~ ^-?[0-9]+$ ]] ;;
+        *) return 0 ;;
+    esac
+}
+
+edit_input() {
+    local name="$1" value
+    shift
+    if value=$(gum input "$@"); then
+        if valid_input_value "$name" "$value"; then
+            printf -v "$name" '%s' "$value"
+        else
+            printf 'Invalid %s. Previous value preserved.\n' "$name" >&2
+            pause
+        fi
+    fi
+    return 0
+}
+
+sanitize_settings() {
+    # Track which canonical fields exist in the config file
+    # so legacy SPEC migration does NOT overwrite explicitly-set values.
+    if [ $# -ge 1 ] && [ -n "$1" ] && [ -f "$1" ]; then
+        CONFIG_HAS_MTP=0; CONFIG_HAS_MTP_MODE=0; CONFIG_HAS_MTP_DRAFT_MAX=0
+        while IFS='=' read -r key rest; do
+            case "$key" in
+                MTP) CONFIG_HAS_MTP=1 ;;
+                MTP_MODE) CONFIG_HAS_MTP_MODE=1 ;;
+                MTP_DRAFT_MAX) CONFIG_HAS_MTP_DRAFT_MAX=1 ;;
+            esac
+        done < "$1"
+    fi
+    return 0
+}
+
+# ── Config loading ────────────────────────────
+CONFIG_LOADED=0
+if [ -f "$CONFIG" ]; then
+    CONFIG_LOADED=1
+    _pmm_tmp=$(mktemp 2>/dev/null) || true
+    if [ -n "$_pmm_tmp" ]; then
+        grep -vE '^(export[[:space:]]+)?(VLLM_|MIRAI_|BACKEND=|PLUGIN=|PLUGIN_DIR=|PMM_PLUGIN_)' "$CONFIG" > "$_pmm_tmp" 2>/dev/null || true
+        source "$_pmm_tmp"
+        rm -f "$_pmm_tmp"
+    else
+        source "$CONFIG"
+    fi
+    sanitize_settings "$CONFIG"
+fi
+
+SAVED_MODEL_ROOT="$MODEL_ROOT"
+MODEL_ROOT="${GGUFLY_MODEL_ROOT:-${PMM_MODEL_ROOT:-$MODEL_ROOT}}"
+SERVER_BIN="${GGUFLY_SERVER_BIN:-${PMM_SERVER_BIN:-$SERVER_BIN}}"
+BENCH_BIN="${GGUFLY_BENCH_BIN:-${PMM_BENCH_BIN:-$BENCH_BIN}}"
+
+# Legacy SPEC migration (preserved from v3.x)
+if [ -n "${SPEC_MODE:-}" ] && [ "${CONFIG_HAS_MTP_MODE:-0}" -eq 0 ]; then MTP_MODE="$SPEC_MODE"; fi
+if [ -n "${SPEC_MODE:-}" ] && [ "${CONFIG_HAS_MTP:-0}" -eq 0 ]; then MTP=on; fi
+if [ -n "${SPEC_DRAFT_MODEL:-}" ] && [ "${CONFIG_HAS_MTP:-0}" -eq 0 ]; then MTP=on; fi
+if [ -n "${SPEC_DRAFT_TOKENS:-}" ] && [ "${CONFIG_HAS_MTP_DRAFT_MAX:-0}" -eq 0 ]; then MTP_DRAFT_MAX="$SPEC_DRAFT_TOKENS"; fi
+LEGACY_SPEC_DRAFT_MODEL_SET=0
+[ -n "${SPEC_DRAFT_MODEL:-}" ] && LEGACY_SPEC_DRAFT_MODEL_SET=1
+
+# Resolve SERVER_BIN from runtime if not set explicitly
+if [ -z "$SERVER_BIN" ] || [ ! -x "$SERVER_BIN" ]; then
+    if [ -n "$RUNTIME_ID" ] && [ -x "$RUNTIME_REGISTRY" ]; then
+        local runtime_bin
+        runtime_bin=$("$RUNTIME_REGISTRY" get "$RUNTIME_ID" "binary" 2>/dev/null || echo "")
+        if [ -n "$runtime_bin" ] && [ -x "$runtime_bin" ]; then
+            SERVER_BIN="$runtime_bin"
+        else
+            local runtime_folder
+            runtime_folder=$("$RUNTIME_REGISTRY" get "$RUNTIME_ID" "folder" 2>/dev/null || echo "")
+            if [ -n "$runtime_folder" ]; then
+                runtime_folder="${runtime_folder/#\~/$HOME}"
+                local discovered
+                discovered=$("$RUNTIME_REGISTRY" discover "$runtime_folder" 2>/dev/null | head -1) || true
+                [ -n "$discovered" ] && [ -x "$discovered" ] && SERVER_BIN="$discovered"
+            fi
+        fi
+    fi
+fi
+
+# Fallback: scan runtime managed directories
+if [ -z "$SERVER_BIN" ] || [ ! -x "$SERVER_BIN" ]; then
+    for candidate in "$BACKENDS_DIR/llama.cpp"/*/current/bin/llama-server "$BACKENDS_DIR/llama.cpp"/*/bin/llama-server; do
+        if [ -x "$candidate" ]; then
+            SERVER_BIN="$candidate"
+            break
+        fi
+    done
+fi
+
+SERVER_BIN="${SERVER_BIN:-$(command -v llama-server || true)}"
+BENCH_BIN="${BENCH_BIN:-${SERVER_BIN%/*}/llama-bench}"
+
+# ── Runtime defaults ──────────────────────────
+capture_runtime_defaults() {
+    DEFAULT_CTX="$CTX" DEFAULT_NGL="$NGL" DEFAULT_FLASH="$FLASH"
+    DEFAULT_BATCH="$BATCH" DEFAULT_UBATCH="$UBATCH" DEFAULT_PARALLEL="$PARALLEL"
+    DEFAULT_TEMP="$TEMP" DEFAULT_TOP_P="$TOP_P" DEFAULT_TOP_K="$TOP_K" DEFAULT_MIN_P="$MIN_P"
+    DEFAULT_CACHE_K="$CACHE_K" DEFAULT_CACHE_V="$CACHE_V"
+    DEFAULT_REASONING_BUDGET="$REASONING_BUDGET" DEFAULT_MAX_OUTPUT_TOKENS="$MAX_OUTPUT_TOKENS"
+    DEFAULT_VISION="$VISION" DEFAULT_MMPROJ_PATH="$MMPROJ_PATH"
+    DEFAULT_MTP="$MTP" DEFAULT_MTP_MODE="$MTP_MODE" DEFAULT_MTP_DRAFT_MAX="$MTP_DRAFT_MAX" DEFAULT_MTP_DRAFT_FLAG="$MTP_DRAFT_FLAG"
+    DEFAULT_LORA_ENABLED="$LORA_ENABLED" DEFAULT_LORA_SCALE="$LORA_SCALE" DEFAULT_LORA_PATH="$LORA_PATH"
+    DEFAULT_RUNTIME_ID="$RUNTIME_ID"
+}
+capture_runtime_defaults
+
+# ── Model scanning ────────────────────────────
+scan_models() {
+    [ -d "$MODEL_ROOT" ] || { echo "Model directory not found: $MODEL_ROOT" >&2; return 1; }
+    find -L "$MODEL_ROOT" -type f -iname '*.gguf' ! -iname '*mmproj*' ! -iname '*lora*' ! -iname '*kv-bias*' ! -iname '*dspark*' | sort | while IFS= read -r model; do
+        if [[ "$model" =~ -([0-9]{5})-of-([0-9]{5})\.[gG][gG][uU][fF]$ ]] && [ "${BASH_REMATCH[1]}" != 00001 ]; then continue; fi
+        printf '%s\n' "$model"
+    done
+}
+
+# ── Codec detection ──────────────────────────
+model_detect() {
+    local path="$1"
+    if [ -z "$path" ] || [ ! -e "$path" ]; then
+        echo '{}'
+        return
+    fi
+    python3 "$MODEL_DETECT_PY" "$path" 2>/dev/null || echo '{}'
+}
+
+model_detect_key() {
+    local path="$1" key="$2"
+    model_detect "$path" | python3 -c "
+import sys, json
+try:
+    d = json.load(sys.stdin)
+    print(d.get('$key', '') or '')
+except: print('')
+" 2>/dev/null || echo ''
+}
+
+model_codec() {
+    model_detect_key "$1" "codec"
+}
+
+model_format_str() {
+    local path="$1"
+    model_detect_key "$path" "format"
+}
+
+model_architecture() {
+    model_detect_key "$1" "architecture"
+}
+
+# ── Runtime management helpers ────────────────
+runtime_registry_get() {
+    local id="$1" key="${2:-}"
+    if [ -x "$RUNTIME_REGISTRY" ]; then
+        if [ -n "$key" ]; then
+            "$RUNTIME_REGISTRY" get "$id" "$key" 2>/dev/null || return 1
+        else
+            "$RUNTIME_REGISTRY" get "$id" 2>/dev/null || return 1
+        fi
+    fi
+}
+
+runtime_registry_list() {
+    runtime_registry_list_ids 2>/dev/null || true
+}
+
+runtime_display_name() {
+    local id="$1"
+    local name
+    name=$(runtime_registry_get "$id" "display_name") || { echo "$id"; return 1; }
+    echo "$name"
+}
+
+runtime_folder_expanded() {
+    local id="$1"
+    local folder
+    folder=$(runtime_registry_get "$id" "folder") || return 1
+    folder="${folder/#\~/$HOME}"
+    readlink -f "$folder" 2>/dev/null || echo "$folder"
+}
+
+runtime_is_managed() {
+    runtime_registry_get "$1" "managed" | grep -q "true"
+}
+
+runtime_is_installed() {
+    local id="$1"
+    local binary_name
+    binary_name=$(runtime_registry_get "$id" "binary" 2>/dev/null || echo "")
+
+    if [ -n "$binary_name" ] && [ -x "$binary_name" ]; then
+        return 0
+    fi
+
+    local folder_expanded
+    folder_expanded=$(runtime_folder_expanded "$id" 2>/dev/null) || return 1
+    [ -d "$folder_expanded" ] || return 1
+
+    # Check for binary in standard locations
+    [ -x "$folder_expanded/bin/llama-server" ] && return 0
+    [ -x "$folder_expanded/llama-server" ] && return 0
+
+    # Check resolved symlink
+    local resolved
+    resolved=$(readlink -f "$folder_expanded" 2>/dev/null || echo "")
+    [ -n "$resolved" ] && [ -x "$resolved/bin/llama-server" ] && return 0
+
+    return 1
+}
+
+runtime_status_for_display() {
+    local id="$1"
+    local managed
+    managed=$(runtime_registry_get "$id" "managed" 2>/dev/null || echo "false")
+
+    if [ "$managed" = "true" ]; then
+        if runtime_is_installed "$id"; then
+            echo "Installed"
+        else
+            echo "Not installed"
+        fi
+    else
+        local folder
+        folder=$(runtime_folder_expanded "$id" 2>/dev/null) || { echo "Missing folder"; return 0; }
+        if [ -d "$folder" ]; then
+            echo "Available"
+        else
+            echo "Missing folder"
+        fi
+    fi
+}
+
+resolve_runtime_binary() {
+    local id="$1"
+
+    if [ -n "${GGUFLY_SERVER_BIN:-}" ]; then
+        echo "$GGUFLY_SERVER_BIN"
+        return 0
+    fi
+
+    local binary
+    binary=$(runtime_registry_get "$id" "binary" 2>/dev/null || echo "")
+    if [ -x "$binary" ]; then
+        echo "$binary"
+        return 0
+    fi
+
+    local folder
+    folder=$(runtime_folder_expanded "$id" 2>/dev/null) || return 1
+
+    local discovered
+    discovered=$("$RUNTIME_REGISTRY" discover "$folder" 2>/dev/null | head -1) || {
+        # Manually search
+        for candidate in "$folder/bin/llama-server" "$folder/build/bin/llama-server" "$folder/build/bin/Release/llama-server" "$folder/llama-server"; do
+            if [ -x "$candidate" ]; then
+                echo "$candidate"
+                return 0
+            fi
+        done
+        return 1
+    }
+
+    if [ -x "$discovered" ]; then
+        echo "$discovered"
+        return 0
+    fi
+
+    return 1
+}
+
+# ── Information helpers ──────────────────────
+model_info() {
+    local path="$1"
+    local codec arch name
+    codec=$(model_codec "$path")
+    arch=$(model_architecture "$path")
+    name=$(model_detect_key "$path" "name")
+
+    if [ -n "$name" ] && [ "$name" != "$(basename "$path")" ]; then
+        echo "Name: $name"
+    fi
+    echo "Architecture: ${arch:-unknown}"
+    echo "Codec: ${codec:-Unknown}"
+    echo "File: $(basename "$path")"
+}
+
+gpu_info() {
+    local rows name capability architecture
+    rows=$(nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader 2>/dev/null) || {
+        echo "NVIDIA GPU unavailable (driver/tool missing); architecture unknown."; return 0;
+    }
+    while IFS=, read -r name capability; do
+        capability="${capability// /}"
+        case "$capability" in
+            8.9) architecture=Ada ;;
+            8.0|8.6|8.7) architecture=Ampere ;;
+            9.0) architecture=Hopper ;;
+            10.*|12.*) architecture=Blackwell ;;
+            7.5) architecture=Turing ;;
+            *) architecture=Unknown ;;
+        esac
+        printf '%s | compute %s | %s\n' "$name" "$capability" "$architecture"
+    done <<< "$rows"
+}
+
+# ── Backend resolution (always llama.cpp) ──
+resolve_backend() { printf 'llama.cpp\n'; }
+backend_plugin_compatible() { return 0; }
+
+# ── Validate settings ────────────────────────
+validate_settings() {
+    python3 - "$CTX" "$NGL" "$BATCH" "$UBATCH" "$PARALLEL" "$PORT" "$TEMP" "$TOP_P" "$TOP_K" "$MIN_P" "$REASONING_BUDGET" "$MAX_OUTPUT_TOKENS" "$LORA_SCALE" "$MTP_DRAFT_MAX" "$STARTUP_TIMEOUT" <<'PY' || return 1
+import math, re, sys
+names = 'CTX NGL BATCH UBATCH PARALLEL PORT TEMP TOP_P TOP_K MIN_P REASONING_BUDGET MAX_OUTPUT_TOKENS LORA_SCALE MTP_DRAFT_MAX STARTUP_TIMEOUT'.split()
+v = dict(zip(names, sys.argv[1:]))
+try:
+    for name in names:
+        text = v[name]
+        if name not in ('TEMP', 'TOP_P', 'MIN_P', 'LORA_SCALE'):
+            if not re.fullmatch(r'-?(0|[1-9][0-9]*)', text):
+                raise ValueError(f'{name} must be an integer without leading zeros')
+        number = float(text)
+        if not math.isfinite(number): raise ValueError(f'{name} must be finite')
+        low, high = {
+            'NGL': (-1, 2147483647), 'PORT': (1, 65535),
+            'TEMP': (0, 100), 'TOP_P': (0, 1), 'MIN_P': (0, 1),
+            'TOP_K': (0, 2147483647), 'REASONING_BUDGET': (-1, 2147483647),
+            'MAX_OUTPUT_TOKENS': (-1, 2147483647),
+            'LORA_SCALE': (-100, 100), 'STARTUP_TIMEOUT': (1, 86400),
+        }.get(name, (1, 2147483647))
+        if not low <= number <= high: raise ValueError(f'{name} must be between {low} and {high}')
+    if int(v['UBATCH']) > int(v['BATCH']): raise ValueError('UBATCH must not exceed BATCH')
+    if int(v['PARALLEL']) > int(v['CTX']): raise ValueError('PARALLEL must not exceed CTX')
+except ValueError as exc:
+    print(f'Invalid settings: {exc}', file=sys.stderr)
+    sys.exit(1)
+PY
+    [ -n "$HOST" ] && [[ "$HOST" != *[[:space:]/]* ]] || { echo "HOST must be a hostname or IP address." >&2; return 1; }
+    for field in VISION MTP LORA_ENABLED; do
+        [[ "${!field}" =~ ^(on|off)$ ]] || { echo "Invalid $field: use on/off." >&2; return 1; }
+    done
+    [[ "$FLASH" =~ ^(on|off|auto)$ ]] || { echo "Invalid FLASH: use on/off/auto." >&2; return 1; }
+    for field in CACHE_K CACHE_V; do
+        [[ "${!field}" =~ ^(f32|f16|bf16|q8_0|q4_0|q4_1|q5_0|q5_1|iq4_nl)$ ]] || { echo "Invalid $field cache type." >&2; return 1; }
+    done
+    [[ "$MTP_DRAFT_FLAG" =~ ^--(draft-max|spec-draft-n-max)$ ]] || { echo "Invalid MTP draft flag." >&2; return 1; }
+    [[ "$MTP_MODE" =~ ^(mtp|draft-mtp)$ ]] || { echo "MTP mode must be mtp or draft-mtp." >&2; return 1; }
+    if [ "$LORA_ENABLED" = on ] && [ ! -r "$LORA_PATH" ]; then echo "LoRA file not readable: $LORA_PATH" >&2; return 1; fi
+}
+
+# ── Server lifecycle ─────────────────────────
+api_base() {
+    local RUN_HOST="$HOST" RUN_PORT="$PORT" RUN_MODEL=""
+    if server_pid >/dev/null && [ -f "$STATE_DIR/runtime.env" ]; then
+        source "$STATE_DIR/runtime.env"
+    fi
+    case "$RUN_HOST" in
+        0.0.0.0) RUN_HOST=127.0.0.1 ;;
+        ::) RUN_HOST=::1 ;;
+    esac
+    [[ "$RUN_HOST" != *:* ]] || RUN_HOST="[$RUN_HOST]"
+    printf 'http://%s:%s' "$RUN_HOST" "$RUN_PORT"
+}
+
+port_available() {
+    python3 - "$HOST" "$PORT" <<'PY'
+import socket, sys
+try:
+    addresses = socket.getaddrinfo(sys.argv[1], int(sys.argv[2]), type=socket.SOCK_STREAM)
+    for family, kind, protocol, _, address in addresses:
+        with socket.socket(family, kind, protocol) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(address)
+except (OSError, ValueError) as exc:
+    print(f'Cannot bind {sys.argv[1]}:{sys.argv[2]}: {exc}.', file=sys.stderr)
+    sys.exit(1)
+PY
+}
+
+backend_supports() {
+    jq -e --arg flag "$1" 'has($flag) and (.[$flag].removed | not)' <<< "$BACKEND_OPTIONS" >/dev/null
+}
+
+preflight() {
+    [ -e "$CURRENT_MODEL" ] || { echo "Model file missing: $CURRENT_MODEL" >&2; return 1; }
+    validate_settings || return 1
+
+    [ -x "$SERVER_BIN" ] || { echo "Set GGUFLY_SERVER_BIN or select a runtime with a valid llama-server." >&2; return 1; }
+    python3 "$SCRIPT_DIR/ggufly-gguf-info.py" "$CURRENT_MODEL" >/dev/null || return 1
+    python3 - "$CURRENT_MODEL" <<'CHECK' || return 1
+import pathlib, re, sys
+p = pathlib.Path(sys.argv[1])
+m = re.fullmatch(r'(.*)-(\d{5})-of-(\d{5})(\.[gG][gG][uU][fF])', p.name)
+if m:
+    count = int(m[3])
+    if m[2] != '00001' or count < 1 or count > 99999:
+        sys.exit('Select the first valid GGUF shard.')
+    for i in range(1, count + 1):
+        shard = p.with_name(f'{m[1]}-{i:05d}-of-{count:05d}{m[4]}')
+        if not shard.is_file(): sys.exit(f'Missing GGUF shard: {shard.name}')
+CHECK
+
+    local BACKEND_HELP BACKEND_OPTIONS
+    BACKEND_HELP=$(timeout 10 "$SERVER_BIN" --help 2>&1) || { echo "Backend --help failed or timed out: $SERVER_BIN" >&2; printf '%s\n' "$BACKEND_HELP" | tail -8 >&2; return 1; }
+    BACKEND_OPTIONS=$(python3 "$SCRIPT_DIR/ggufly-backend-info.py" <<< "$BACKEND_HELP") || {
+        echo "Unable to parse backend help." >&2; return 1;
+    }
+    for flag in -m --host --port -ngl -fa -c -b -ub -np -n --temp --top-p --top-k --min-p --cache-type-k --cache-type-v --jinja; do
+        backend_supports "$flag" || { echo "Backend does not advertise $flag." >&2; return 1; }
+    done
+    if [ "$VISION" = on ]; then
+        if [ -n "$MMPROJ_PATH" ]; then
+            backend_supports --mmproj || { echo "Backend lacks --mmproj." >&2; return 1; }
+            VISION_ARG_MODE="path"
+        elif backend_supports --mmproj-auto; then
+            VISION_ARG_MODE="auto"
+        elif backend_supports --mmproj; then
+            find_mmproj >/dev/null || return 1
+            VISION_ARG_MODE="path"
+        else
+            echo "Backend lacks --mmproj." >&2; return 1
+        fi
+    fi
+    if [ "$MTP" = on ]; then
+        if jq -e --arg flag "$MTP_DRAFT_FLAG" '.[$flag].removed == true' <<< "$BACKEND_OPTIONS" >/dev/null; then
+            echo "Backend marks $MTP_DRAFT_FLAG as removed." >&2
+            jq -r --arg flag "$MTP_DRAFT_FLAG" '.[$flag].description' <<< "$BACKEND_OPTIONS" >&2
+            return 1
+        fi
+        if ! backend_supports --spec-type || ! backend_supports "$MTP_DRAFT_FLAG"; then
+            echo "Backend lacks --spec-type and $MTP_DRAFT_FLAG." >&2
+            return 1
+        fi
+        if ! jq -e --arg mode "$MTP_MODE" '."--spec-type".values | index($mode) != null' <<< "$BACKEND_OPTIONS" >/dev/null; then
+            echo "Unsupported MTP mode '$MTP_MODE'." >&2
+            echo "Valid modes: mtp, draft-mtp" >&2
+            return 1
+        fi
+    fi
+    if [ "$MTP" = on ] && [ "$LEGACY_SPEC_DRAFT_MODEL_SET" -eq 1 ]; then
+        echo "Legacy SPEC_DRAFT_MODEL migrated as embedded MTP." >&2
+    fi
+    if [ "$LORA_ENABLED" = on ]; then
+        backend_supports --lora-scaled || { echo "Backend lacks --lora-scaled." >&2; return 1; }
+    fi
+    if [ "$REASONING_BUDGET" != -1 ]; then
+        backend_supports --reasoning-budget || { echo "Backend lacks --reasoning-budget." >&2; return 1; }
+    fi
+    build_command
+}
+
+# ── Server command building ──────────────────
+build_command() {
+    [ -x "$SERVER_BIN" ] || { echo "Set GGUFLY_SERVER_BIN or select a runtime with llama-server." >&2; return 1; }
+    [ -f "$CURRENT_MODEL" ] || { echo "Model file missing." >&2; return 1; }
+    validate_settings || return 1
+    SERVER_ARGS=(
+        "$SERVER_BIN"
+        -m "$CURRENT_MODEL"
+        --host "$HOST"
+        --port "$PORT"
+        -ngl "$NGL"
+        -fa "$FLASH"
+        -c "$CTX"
+        -b "$BATCH"
+        -ub "$UBATCH"
+        -np "$PARALLEL"
+        -n "$MAX_OUTPUT_TOKENS"
+        --temp "$TEMP"
+        --top-p "$TOP_P"
+        --top-k "$TOP_K"
+        --min-p "$MIN_P"
+        --cache-type-k "$CACHE_K"
+        --cache-type-v "$CACHE_V"
+        --jinja
+    )
+    if [ "$LORA_ENABLED" = "on" ]; then
+        SERVER_ARGS+=(--lora-scaled "$LORA_PATH:$LORA_SCALE")
+    fi
+    if [ "$REASONING_BUDGET" != "-1" ]; then
+        SERVER_ARGS+=(--reasoning-budget "$REASONING_BUDGET")
+    fi
+    if [ "$VISION" = "on" ]; then
+        if [ -n "$MMPROJ_PATH" ]; then
+            local mmproj; mmproj=$(find_mmproj) || return 1
+            SERVER_ARGS+=(--mmproj "$mmproj")
+        elif [ "${VISION_ARG_MODE:-}" = "auto" ]; then
+            SERVER_ARGS+=(--mmproj-auto)
+        else
+            local mmproj; mmproj=$(find_mmproj) || return 1
+            SERVER_ARGS+=(--mmproj "$mmproj")
+        fi
+    fi
+    if [ "$MTP" = on ]; then
+        SERVER_ARGS+=(--spec-type "$MTP_MODE" "$MTP_DRAFT_FLAG" "$MTP_DRAFT_MAX")
+    fi
+}
+
+# ── Config persistence ──────────────────────
+save_config() {
+    sanitize_settings
+    local temporary
+    temporary=$(mktemp "$CONFIG.XXXXXX") || return 1
+    {
+        if [ -z "${GGUFLY_MODEL_ROOT:-}" ]; then
+            printf 'MODEL_ROOT=%q\n' "$SAVED_MODEL_ROOT"
+        elif [ -n "$SAVED_MODEL_ROOT" ]; then
+            printf 'MODEL_ROOT=%q\n' "$SAVED_MODEL_ROOT"
+        fi
+        printf 'HOST=%q\n' "$HOST"
+        printf 'PORT=%q\n' "$PORT"
+        printf 'STARTUP_TIMEOUT=%q\n' "$STARTUP_TIMEOUT"
+        printf 'CTX=%q\n' "$CTX"
+        printf 'NGL=%q\n' "$NGL"
+        printf 'FLASH=%q\n' "$FLASH"
+        printf 'BATCH=%q\n' "$BATCH"
+        printf 'UBATCH=%q\n' "$UBATCH"
+        printf 'PARALLEL=%q\n' "$PARALLEL"
+        printf 'TEMP=%q\n' "$TEMP"
+        printf 'TOP_P=%q\n' "$TOP_P"
+        printf 'TOP_K=%q\n' "$TOP_K"
+        printf 'MIN_P=%q\n' "$MIN_P"
+        printf 'CACHE_K=%q\n' "$CACHE_K"
+        printf 'CACHE_V=%q\n' "$CACHE_V"
+        printf 'REASONING_BUDGET=%q\n' "$REASONING_BUDGET"
+        printf 'MAX_OUTPUT_TOKENS=%q\n' "$MAX_OUTPUT_TOKENS"
+        printf 'VISION=%q\n' "$VISION"
+        printf 'MMPROJ_PATH=%q\n' "$MMPROJ_PATH"
+        printf 'MTP=%q\n' "$MTP"
+        printf 'MTP_MODE=%q\n' "$MTP_MODE"
+        printf 'MTP_DRAFT_MAX=%q\n' "$MTP_DRAFT_MAX"
+        printf 'MTP_DRAFT_FLAG=%q\n' "$MTP_DRAFT_FLAG"
+        printf 'LORA_ENABLED=%q\n' "$LORA_ENABLED"
+        printf 'LORA_SCALE=%q\n' "$LORA_SCALE"
+        printf 'LORA_PATH=%q\n' "$LORA_PATH"
+        printf 'CURRENT_MODEL=%q\n' "$CURRENT_MODEL"
+    } > "$temporary" && mv -f -- "$temporary" "$CONFIG"
+}
+
+model_profile_file() {
+    local key
+    key=$(printf '%s' "$CURRENT_MODEL" | sha256sum | awk '{print $1}')
+    printf '%s/%s.env\n' "$MODEL_PROFILE_DIR" "$key"
+}
+
+reset_model_runtime_defaults() {
+    CTX="$DEFAULT_CTX" NGL="$DEFAULT_NGL" FLASH="$DEFAULT_FLASH"
+    BATCH="$DEFAULT_BATCH" UBATCH="$DEFAULT_UBATCH" PARALLEL="$DEFAULT_PARALLEL"
+    TEMP="$DEFAULT_TEMP" TOP_P="$DEFAULT_TOP_P" TOP_K="$DEFAULT_TOP_K" MIN_P="$DEFAULT_MIN_P"
+    CACHE_K="$DEFAULT_CACHE_K" CACHE_V="$DEFAULT_CACHE_V"
+    REASONING_BUDGET="$DEFAULT_REASONING_BUDGET" MAX_OUTPUT_TOKENS="$DEFAULT_MAX_OUTPUT_TOKENS"
+    VISION="$DEFAULT_VISION" MMPROJ_PATH="$DEFAULT_MMPROJ_PATH"
+    MTP="$DEFAULT_MTP" MTP_MODE="$DEFAULT_MTP_MODE" MTP_DRAFT_MAX="$DEFAULT_MTP_DRAFT_MAX" MTP_DRAFT_FLAG="$DEFAULT_MTP_DRAFT_FLAG"
+    LORA_ENABLED="$DEFAULT_LORA_ENABLED" LORA_SCALE="$DEFAULT_LORA_SCALE" LORA_PATH="$DEFAULT_LORA_PATH"
+    RUNTIME_ID="$DEFAULT_RUNTIME_ID"
+    RUNTIME_RECOMMENDED=""
+}
+
+save_model_profile() {
+    sanitize_settings
+    [ -n "$CURRENT_MODEL" ] || return 0
+    local profile; profile=$(model_profile_file)
+    local temporary; temporary=$(mktemp "$profile.XXXXXX") || return 1
+    {
+        printf 'CTX=%q\n' "$CTX"
+        printf 'NGL=%q\n' "$NGL"
+        printf 'FLASH=%q\n' "$FLASH"
+        printf 'BATCH=%q\n' "$BATCH"
+        printf 'UBATCH=%q\n' "$UBATCH"
+        printf 'PARALLEL=%q\n' "$PARALLEL"
+        printf 'TEMP=%q\n' "$TEMP"
+        printf 'TOP_P=%q\n' "$TOP_P"
+        printf 'TOP_K=%q\n' "$TOP_K"
+        printf 'MIN_P=%q\n' "$MIN_P"
+        printf 'CACHE_K=%q\n' "$CACHE_K"
+        printf 'CACHE_V=%q\n' "$CACHE_V"
+        printf 'REASONING_BUDGET=%q\n' "$REASONING_BUDGET"
+        printf 'MAX_OUTPUT_TOKENS=%q\n' "$MAX_OUTPUT_TOKENS"
+        printf 'VISION=%q\n' "$VISION"
+        printf 'MMPROJ_PATH=%q\n' "$MMPROJ_PATH"
+        printf 'MTP=%q\n' "$MTP"
+        printf 'MTP_MODE=%q\n' "$MTP_MODE"
+        printf 'MTP_DRAFT_MAX=%q\n' "$MTP_DRAFT_MAX"
+        printf 'MTP_DRAFT_FLAG=%q\n' "$MTP_DRAFT_FLAG"
+        printf 'LORA_ENABLED=%q\n' "$LORA_ENABLED"
+        printf 'LORA_SCALE=%q\n' "$LORA_SCALE"
+        printf 'LORA_PATH=%q\n' "$LORA_PATH"
+        printf 'RUNTIME_ID=%q\n' "$RUNTIME_ID"
+    } > "$temporary" && mv -f -- "$temporary" "$profile"
+}
+
+load_model_profile() {
+    [ -n "$CURRENT_MODEL" ] || return 1
+    reset_model_runtime_defaults
+
+    local profile; profile=$(model_profile_file)
+    if [ -f "$profile" ]; then
+        source "$profile"
+    fi
+
+    # After loading profile, resolve runtime binary
+    if [ -z "${GGUFLY_SERVER_BIN:-}" ]; then
+        if [ -n "$RUNTIME_ID" ]; then
+            local resolved_bin
+            resolved_bin=$(resolve_runtime_binary "$RUNTIME_ID" 2>/dev/null || echo "")
+            if [ -n "$resolved_bin" ]; then
+                SERVER_BIN="$resolved_bin"
+            fi
+        fi
+    fi
+
+    # Compute recommendation based on codec
+    if [ -n "$CURRENT_MODEL" ] && [ -x "$RUNTIME_REGISTRY" ]; then
+        local codec
+        codec=$(model_codec "$CURRENT_MODEL")
+        if [ -n "$codec" ] && [ "$codec" != "Unknown" ]; then
+            RUNTIME_RECOMMENDED=$("$RUNTIME_REGISTRY" recommend "$codec" 2>/dev/null || echo "")
+        else
+            RUNTIME_RECOMMENDED=""
+        fi
+    fi
+
+    sanitize_settings "" persist
+}
+
+# ── Process & health ─────────────────────────
+pause() { echo; read -r -p "Press Enter to continue..." || true; }
+
+title() {
+    clear
+    local cols="${TERM_COLS:-80}"
+    [ "$cols" -gt 120 ] && cols=120
+    printf '%b' "$C_CYAN$C_BOLD"
+    printf '%s\n' "  GGUFly"
+    printf '%s\n' "  GGUF models • llama.cpp runtimes • local inference"
+    printf '%b' "$C_RESET"
+    printf '%b' "$C_DIM$C_GRAY"
+    printf '%s\n' "  GGUF Runtime & Backend Control"
+    printf '%b' "$C_RESET"
+    printf '%b' "$C_DIM$C_GRAY"
+    sep "$cols"
+    printf '%b' "$C_RESET"
+}
+
+process_start() {
+    [[ "$1" =~ ^[1-9][0-9]*$ ]] || return 1
+    local stat; stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+    stat="${stat##*) }"
+    [[ "$stat" != Z\ * ]] || return 1
+    awk '{print $20}' <<< "$stat"
+}
+
+server_pid() {
+    if [ -f "$PIDFILE" ]; then
+        local pid; pid=$(cat "$PIDFILE" 2>/dev/null || true)
+        local recorded actual
+        [ "$(cat "$PIDFILE.boot" 2>/dev/null)" = "$(cat /proc/sys/kernel/random/boot_id)" ] || return 1
+        recorded=$(cat "$PIDFILE.start" 2>/dev/null || true)
+        actual=$(process_start "$pid")
+        if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && [ -n "$recorded" ] && [ "$recorded" = "$actual" ] && kill -0 "$pid" 2>/dev/null; then
+            echo "$pid"; return 0
+        fi
+    fi
+    return 1
+}
+
+server_health() {
+    curl --noproxy '*' -fsS --max-time 1 "$(api_base)/health" >/dev/null 2>&1
+}
+
+# ── API readiness ───────────────────────────
+api_models_info() {
+    local body expected_id="" model_id
+    if server_pid >/dev/null && [ -f "$STATE_DIR/runtime.env" ]; then
+        source "$STATE_DIR/runtime.env"
+        expected_id=$(basename "${RUN_MODEL:-}" 2>/dev/null || true)
+        [ "$expected_id" = "." ] && expected_id=""
+    fi
+    if body=$(curl --noproxy '*' --max-time 5 -f -sS --connect-timeout 3 "$(api_base)/v1/models" 2>/dev/null); then
+        if [ -n "$expected_id" ]; then
+            model_id=$(jq -er --arg expected "$expected_id" '
+                ([.data[]?.id // empty] | map(select(. == $expected or (split("/")[-1] == $expected)))[0] // empty)
+            ' <<< "$body" 2>/dev/null || true)
+            if [ -z "$model_id" ]; then
+                printf '%s\n' "malformed"; return 2
+            fi
+        else
+            model_id=$(jq -er '.data[0].id // empty' <<< "$body" 2>/dev/null || true)
+        fi
+        if [ -n "$model_id" ]; then printf '%s\n' "$model_id"; return 0; fi
+        printf '%s\n' "malformed"; return 2
+    fi
+    printf '%s\n' "unavailable"; return 1
+}
+
+# ── Model selection ─────────────────────────
+choose_model() {
+    local selected models
+    models=$(scan_models) || { pause; return 1; }
+    [ -n "$models" ] || { echo "No models found in $MODEL_ROOT." >&2; pause; return 1; }
+
+    selected=$(
+        printf '%s\n' "$models" \
+        | gum filter --height 20 --placeholder "Search model..."
+    )
+    [ -n "$selected" ] || return 1
+
+    # Save previous model's profile when switching to a different one
+    if [ -n "$CURRENT_MODEL" ] && [ "$selected" != "$CURRENT_MODEL" ] && { [ -f "$CURRENT_MODEL" ] || [ -d "$CURRENT_MODEL" ]; }; then
+        save_model_profile
+    fi
+
+    CURRENT_MODEL="$selected"
+
+    # Show info
+    local codec arch name
+    codec=$(model_codec "$CURRENT_MODEL")
+    arch=$(model_architecture "$CURRENT_MODEL")
+    echo "Model: $(basename "$CURRENT_MODEL")"
+    echo "Architecture: ${arch:-unknown}"
+    echo "Codec: ${codec:-Unknown}"
+
+    # Show recommendation if available and no runtime selected yet
+    if [ -z "$RUNTIME_ID" ] || [ "$RUNTIME_ID" = "Not selected" ]; then
+        if [ -n "$codec" ] && [ "$codec" != "Unknown" ] && [ -x "$RUNTIME_REGISTRY" ]; then
+            local recommended
+            recommended=$("$RUNTIME_REGISTRY" recommend "$codec" 2>/dev/null || echo "")
+            if [ -n "$recommended" ]; then
+                echo "Recommended runtime: $recommended"
+                RUNTIME_RECOMMENDED="$recommended"
+            fi
+        fi
+    fi
+
+    gpu_info
+    pause
+
+    load_model_profile
+    save_config
+}
+
+find_mmproj() {
+    if [ -n "$MMPROJ_PATH" ]; then
+        [ -r "$MMPROJ_PATH" ] && [ -f "$MMPROJ_PATH" ] || { echo "Projector not readable: $MMPROJ_PATH" >&2; return 1; }
+        printf '%s\n' "$MMPROJ_PATH"; return
+    fi
+    local -a projectors=()
+    mapfile -d '' -t projectors < <(find "$(dirname "$CURRENT_MODEL")" -maxdepth 1 -type f -iname '*mmproj*.gguf' -print0)
+    [ "${#projectors[@]}" -eq 1 ] || { echo "Vision requires exactly one adjacent mmproj (found ${#projectors[@]})." >&2; return 1; }
+    printf '%s\n' "${projectors[0]}"
+}
+
+# ── Lifecycle lock ──────────────────────────
+with_lifecycle_lock() ( flock -n 9 || { echo "Another manager is running; retry." >&2; return 1; }; "$@"; ) 9>"$STATE_DIR/lifecycle.lock"
+
+stop_server() { with_lifecycle_lock stop_server_locked; }
+
+stop_server_locked() {
+    local pid
+    if ! pid=$(server_pid); then
+        echo "No verified managed process to stop."
+        return 0
+    fi
+    echo "Stopping managed server PID $pid..."
+    [ "$(server_pid)" = "$pid" ] || return 1
+    kill -TERM "$pid" 2>/dev/null || true
+    for _ in {1..40}; do server_pid >/dev/null || break; sleep 0.1; done
+    if [ "$(server_pid)" = "$pid" ]; then
+        echo "Graceful shutdown timed out; killing."
+        kill -KILL "$pid" 2>/dev/null || true
+        for _ in {1..20}; do server_pid >/dev/null || break; sleep 0.1; done
+    fi
+    server_pid >/dev/null && { echo "Unable to stop managed process." >&2; return 1; }
+    wait "$pid" 2>/dev/null || true
+    rm -f "$PIDFILE" "$PIDFILE.start" "$PIDFILE.boot" "$STATE_DIR/runtime.env"
+    echo "Stopped."
+}
+
+start_server() { with_lifecycle_lock start_server_locked; }
+
+start_server_locked() {
+    server_pid >/dev/null && { echo "Managed process already exists; use Load / Switch Model." >&2; return 1; }
+
+    # Check runtime selection (skip if GGUFLY_SERVER_BIN provides session override)
+    if [ -z "$RUNTIME_ID" ] || [ "$RUNTIME_ID" = "Not selected" ]; then
+        if [ -z "${GGUFLY_SERVER_BIN:-}" ] || [ ! -x "$GGUFLY_SERVER_BIN" ]; then
+            echo ""
+            echo "No llama.cpp runtime selected for this model."
+            echo "Select a runtime in Settings -> Runtime fork."
+            echo ""
+            pause
+            return 1
+        fi
+        # GGUFLY_SERVER_BIN provides a valid explicit binary — use that
+        SERVER_BIN="$GGUFLY_SERVER_BIN"
+    fi
+
+    preflight || return 1
+
+    # Port conflict resolution
+    if ! port_available 2>/dev/null; then
+        echo ""
+        echo "Port $PORT is already in use."
+        echo ""
+        if [ -t 0 ] && [ -t 1 ]; then
+            local port_choice
+            port_choice=$(printf 'Choose a different port\nCancel\n' | gum choose || echo "Cancel")
+            case "$port_choice" in
+                "Choose a different port")
+                    local new_port
+                    if ! new_port=$(gum input --value="8000" --placeholder="Enter an available port number"); then return 1; fi
+                    if [ -z "$new_port" ] || ! [[ "$new_port" =~ ^[0-9]+$ ]]; then
+                        echo "Invalid port." >&2; pause; return 1
+                    fi
+                    PORT="$new_port"
+                    port_available || { echo "Port $PORT also in use." >&2; pause; return 1; }
+                    ;;
+                *) echo "Cancelled."; return 1 ;;
+            esac
+        else
+            echo "Non-interactive: choose a different port." >&2
+            return 1
+        fi
+    fi
+
+    : > "$LOGFILE"
+    echo "Loading $(basename "$CURRENT_MODEL") on $HOST:$PORT (timeout ${STARTUP_TIMEOUT}s)..."
+    echo "Server startup: $(date)" >> "$LOGFILE"
+    echo "Backend: llama.cpp" >> "$LOGFILE"
+    echo "Runtime: $(runtime_display_name "$RUNTIME_ID" 2>/dev/null || echo "$RUNTIME_ID")" >> "$LOGFILE"
+
+    nohup "${SERVER_ARGS[@]}" 9>&- >"$LOGFILE" 2>&1 < /dev/null &
+    local pid=$!
+    local deadline=$((SECONDS + STARTUP_TIMEOUT))
+    echo "$pid" > "$PIDFILE"
+    process_start "$pid" > "$PIDFILE.start" || true
+    cat /proc/sys/kernel/random/boot_id > "$PIDFILE.boot"
+    {
+        printf 'RUN_MODEL=%q\n' "$CURRENT_MODEL"
+        printf 'RUN_HOST=%q\n' "$HOST"
+        printf 'RUN_PORT=%q\n' "$PORT"
+    } > "$STATE_DIR/runtime.env"
+    trap 'stop_server_locked; exit 130' INT TERM
+
+    while (( SECONDS < deadline )); do
+        if ! server_pid >/dev/null; then
+            echo "Server exited before becoming ready." >&2
+            echo "Server log: $LOGFILE" >&2
+            tail -20 "$LOGFILE" >&2
+            wait "$pid" 2>/dev/null || true
+            rm -f "$PIDFILE" "$PIDFILE.start" "$PIDFILE.boot" "$STATE_DIR/runtime.env"
+            return 1
+        fi
+        if server_health && server_pid >/dev/null; then
+            trap - INT TERM
+            echo "Model ready: $(api_base)/v1"
+            return 0
+        fi
+        sleep 0.25
+    done
+
+    echo "Startup timed out." >&2
+    tail -20 "$LOGFILE" >&2
+    stop_server_locked || true
+    return 1
+}
+
+report_action() {
+    local label="$1" report result=0; shift
+    report=$(mktemp "$STATE_DIR/action.XXXXXX") || return 1
+    echo "$label..."
+    "$@" > "$report" 2>&1 || result=$?
+    if [ "$result" -eq 0 ]; then LAST_ACTION="$label succeeded."
+    else LAST_ACTION="$label failed (exit $result):"$'\n'"$(cat "$report")"; fi
+    cat "$report"
+    rm -f -- "$report"
+    printf '%s\n' "$LAST_ACTION"
+    return "$result"
+}
+
+switch_model() {
+    LAST_ACTION="Model selection cancelled."
+    choose_model || return 1
+    LAST_ACTION="Loading cancelled in settings."
+    settings_menu load || return 1
+
+    local result=0
+    report_action "Validation" preflight || { pause; return 1; }
+    local expected_pid
+    expected_pid=$(server_pid || true)
+    if [ -n "$expected_pid" ]; then
+        LAST_ACTION="Switch cancelled; existing model kept running."
+        gum confirm "Stop the managed model and load $(basename "$CURRENT_MODEL")?" || return 1
+    fi
+    report_action "Model loading" with_lifecycle_lock switch_server_locked "$expected_pid" || result=$?
+    pause
+    return "$result"
+}
+
+switch_server_locked() {
+    [ "$(server_pid || true)" = "${1:-}" ] || { echo "Managed process changed; select Load / Switch again." >&2; return 1; }
+    preflight || return 1
+    local RUN_HOST="$HOST" RUN_PORT="$PORT" RUN_MODEL=""
+    if server_pid >/dev/null; then
+        if [ -f "$STATE_DIR/runtime.env" ]; then source "$STATE_DIR/runtime.env"; fi
+        if [ "$HOST:$PORT" != "$RUN_HOST:$RUN_PORT" ]; then port_available || return 1; fi
+        stop_server_locked || return 1
+    fi
+    start_server_locked
+}
+
+# ── Runtime status ──────────────────────────
+runtime_status() {
+    if server_pid >/dev/null; then
+        if server_health; then echo 'RUNNING (managed)'; else echo 'LOADING (see logs)'; fi
+    elif server_health; then
+        echo 'EXTERNAL SERVER'
+    else
+        echo 'STOPPED'
+    fi
+}
+
+runtime_state_status() {
+    if server_pid >/dev/null; then echo "MANAGED: PID $(server_pid)"; return 0; fi
+    if server_health; then echo "EXTERNAL: healthy API at $(api_base)"; return 0; fi
+    if [ -e "$PIDFILE" ] || [ -e "$PIDFILE.start" ] || [ -e "$PIDFILE.boot" ] || [ -e "$STATE_DIR/runtime.env" ]; then
+        echo "STALE: runtime metadata present, no verified process"
+        return 2
+    fi
+    echo "STOPPED: no managed process"
+    return 0
+}
+
+clear_stale_state() {
+    if server_pid >/dev/null; then echo "Refusing to clear metadata for managed process." >&2; return 1; fi
+    if server_health; then echo "Refusing to clear metadata while healthy API exists." >&2; return 1; fi
+    rm -f "$PIDFILE" "$PIDFILE.start" "$PIDFILE.boot" "$STATE_DIR/runtime.env"
+    echo "Cleared stale metadata."
+}
+
+# ── Memory / GPU helpers ────────────────────
+memory_status() {
+    nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv,noheader 2>/dev/null || echo 'NVIDIA usage unavailable.'
+    awk '/MemTotal:/ {total=$2} /MemAvailable:/ {available=$2} END {if (total) printf "RAM: %.1f / %.1f GiB used\n", (total-available)/1048576, total/1048576}' /proc/meminfo
+}
+
+# ══════════════════════════════════════════════
+# STATUS SCREEN
+# ══════════════════════════════════════════════
+status_screen() {
+    sanitize_settings "" persist
+    title
+
+    local status; status=$(runtime_status)
+
+    printf '%b' "$C_DIM$C_GRAY"; sep; printf '%b' "$C_RESET"
+    printf '  %-15s ' "Server"; colored_status "$status"; printf '\n'
+
+    if server_pid >/dev/null && [ -f "$STATE_DIR/runtime.env" ]; then
+        local RUN_MODEL="" RUN_HOST="" RUN_PORT=""
+        source "$STATE_DIR/runtime.env"
+        printf '  %-15s %b%s%b\n' "Loaded model" "$C_CYAN" "$(basename "$RUN_MODEL")" "$C_RESET"
+        printf '  %-15s %s\n' "PID" "$(server_pid)"
+        printf '  %-15s %s\n' "API endpoint" "$(api_base)/v1"
+    fi
+
+    echo
+    printf '%b' "$C_DIM$C_GRAY"; sep; printf '%b' "$C_RESET"
+
+    local model_label="${CURRENT_MODEL:+$(basename "$CURRENT_MODEL")}"
+    printf '  %-17s ' "Model"
+    printf '%b%s%b\n' "$C_CYAN" "${model_label:-None}" "$C_RESET"
+
+    # Codec
+    if [ -n "$CURRENT_MODEL" ]; then
+        local codec; codec=$(model_codec "$CURRENT_MODEL")
+        printf '  %-17s %b%s%b\n' "Codec" "$C_MAGENTA" "${codec:-Unknown}" "$C_RESET"
+    fi
+
+    printf '  %-17s %s\n' "Backend" "llama.cpp"
+    if [ -n "$RUNTIME_ID" ]; then
+        local display_name; display_name=$(runtime_display_name "$RUNTIME_ID" 2>/dev/null || echo "$RUNTIME_ID")
+        printf '  %-17s %s\n' "Runtime" "$display_name"
+    fi
+    printf '  %-17s %s\n' "Context" "$CTX"
+    printf '  %-17s %s\n' "GPU layers" "$NGL"
+    printf '  %-17s %s\n' "KV cache K/V" "$CACHE_K / $CACHE_V"
+    printf '  %-17s %s\n' "MTP" "$MTP"
+    printf '  %-17s %s\n' "Parallel slots" "$PARALLEL"
+
+    echo
+    printf '%b' "$C_DIM$C_GRAY"; sep; printf '%b' "$C_RESET"
+    printf '  %-15s ' "API reachable"; api_ready_lines; echo
+    echo
+    printf '%b' "$C_DIM$C_GRAY"; sep; printf '%b' "$C_RESET"
+    printf '  %b%s%b\n' "$C_BOLD$C_WHITE" "GPU & Memory" "$C_RESET"
+    memory_status
+    pause
+}
+
+# ══════════════════════════════════════════════
+# API READY VIEW
+# ══════════════════════════════════════════════
+api_ready_status() {
+    local base health_status=0 model_status=0 model_id
+    base="$(api_base)"
+    printf 'API base URL  : %s\n' "$base"
+    printf 'OpenAI API    : %s/v1\n' "$base"
+    if server_health; then printf 'API reachable : yes\n'
+    else
+        health_status=$?; [ "$health_status" -ne 0 ] || health_status=1
+        printf 'API reachable : no\n'
+    fi
+    if model_id=$(api_models_info); then model_status=0
+    else model_status=$?; fi
+    case "$model_id" in
+        "unavailable") printf 'Model ID      : unavailable (API not responding)\n' ;;
+        "malformed")   printf 'Model ID      : not reported (unexpected API response)\n' ;;
+        "")            printf 'Model ID      : unknown\n' ;;
+        *)             printf 'Model ID      : %s\n' "$model_id" ;;
+    esac
+    if [ "$health_status" -ne 0 ]; then return 1; fi
+    return "$model_status"
+}
+
+api_ready_lines() { api_ready_status || true; }
+
+api_ready_view() {
+    title
+    printf '%b' "$C_DIM$C_GRAY"; sep; printf '%b' "$C_RESET"
+    printf '  %b%s%b\n' "$C_BOLD$C_WHITE" "API Ready" "$C_RESET"
+    local health_color="$C_GREEN" health_text="yes"
+    if ! server_health; then health_color="$C_RED"; health_text="no"; fi
+    local base; base="$(api_base)"
+    printf '  %-17s %s\n' "API base URL" "$base"
+    printf '  %-17s %s\n' "OpenAI API" "$base/v1"
+    printf '  %-17s ' "API reachable"
+    printf '%b%s%b\n' "$health_color$C_BOLD" "$health_text" "$C_RESET"
+    local model_id="unknown"
+    model_id=$(api_models_info || true)
+    case "$model_id" in
+        "unavailable") model_id="unavailable" ;;
+        "malformed")   model_id="not reported" ;;
+    esac
+    printf '  %-17s %s\n' "Model ID" "$model_id"
+    echo; printf '%b' "$C_DIM$C_GRAY"; sep; printf '%b' "$C_RESET"
+    echo "  Connect an OpenAI-compatible client:"
+    echo "    base_url -> $(api_base)/v1"
+    echo "    model    -> $(api_models_info 2>/dev/null || echo '<model id>')"
+    pause
+}
+
+# ══════════════════════════════════════════════
+# FIXED PRIMARY SETTINGS MENU (v4)
+# ══════════════════════════════════════════════
+settings_menu() {
+    sanitize_settings "" persist
+    local mode="${1:-edit}" value
+
+    while true; do
+        title
+
+        local model_name="${CURRENT_MODEL:+$(basename "$CURRENT_MODEL")}"
+        if [ -n "$model_name" ]; then
+            printf '  %bModel%b : %b%s%b\n' "$C_DIM" "$C_RESET" "$C_CYAN" "$model_name" "$C_RESET"
+        fi
+
+        # Show format
+        if [ -n "$CURRENT_MODEL" ]; then
+            local format_str codec_str
+            format_str=$(model_format_str "$CURRENT_MODEL" 2>/dev/null || echo "GGUF")
+            codec_str=$(model_codec "$CURRENT_MODEL" 2>/dev/null || echo "Unknown")
+            printf '  %bFormat%b  : %s\n' "$C_DIM" "$C_RESET" "$format_str"
+            printf '  %bCodec%b  : %b%s%b\n' "$C_DIM" "$C_RESET" "$C_MAGENTA" "$codec_str" "$C_RESET"
+
+            # Show recommendation if no runtime selected
+            if [ -z "$RUNTIME_RECOMMENDED" ]; then
+                local recommended
+                recommended=$("$RUNTIME_REGISTRY" recommend "$codec_str" 2>/dev/null || echo "")
+                if [ -n "$recommended" ]; then
+                    RUNTIME_RECOMMENDED="$recommended"
+                fi
+            fi
+            if [ -n "$RUNTIME_RECOMMENDED" ] && { [ -z "$RUNTIME_ID" ] || [ "$RUNTIME_ID" = "Not selected" ]; }; then
+                printf '  %bRecommended runtime%b : %b%s%b\n' "$C_DIM" "$C_RESET" "$C_GREEN" "$RUNTIME_RECOMMENDED" "$C_RESET"
+            fi
+        fi
+
+        # Backend
+        printf '  %bBackend%b %b[llama.cpp]%b\n' "$C_DIM" "$C_RESET" "$C_GREEN" "$C_RESET"
+
+        # Runtime info
+        local rt_display="Not selected"
+        if [ -n "$RUNTIME_ID" ] && [ "$RUNTIME_ID" != "Not selected" ]; then
+            rt_display=$(runtime_display_name "$RUNTIME_ID" 2>/dev/null || echo "$RUNTIME_ID")
+        fi
+        printf '  %bRuntime fork%b : %s\n' "$C_DIM" "$C_RESET" "$rt_display"
+
+        local rt_folder_display="Not selected"
+        if [ -n "$RUNTIME_ID" ] && [ "$RUNTIME_ID" != "Not selected" ]; then
+            rt_folder_display=$(runtime_registry_get "$RUNTIME_ID" "folder" 2>/dev/null || echo "Not selected")
+            if [ -n "$rt_folder_display" ]; then
+                rt_folder_display="${rt_folder_display/#\~/$HOME}"
+            fi
+        fi
+        printf '  %bRuntime folder%b : %s\n' "$C_DIM" "$C_RESET" "$rt_folder_display"
+
+        printf '%b' "$C_DIM$C_GRAY"; sep; printf '%b' "$C_RESET"
+        echo
+
+        local -a items=()
+
+        # ── FIXED PRIMARY ORDER ──
+        items+=(
+            "Model                 [$(basename "$CURRENT_MODEL")]"
+            "Format                [$(model_format_str "$CURRENT_MODEL" 2>/dev/null || echo "GGUF")]"
+            "Codec                 [$(model_codec "$CURRENT_MODEL" 2>/dev/null || echo "Unknown")]"
+        )
+        items+=(
+            "Backend               [llama.cpp]"
+            "Runtime fork          [$rt_display]"
+            "Runtime folder        [$(basename "$rt_folder_display" 2>/dev/null || echo "$RUNTIME_ID")]"
+        )
+        items+=(
+            "Context               [$CTX]"
+            "GPU layers            [$NGL]"
+            "KV cache K            [$CACHE_K]"
+            "KV cache V            [$CACHE_V]"
+            "MTP                   [$MTP]"
+            "Parallel slots        [$PARALLEL]"
+        )
+        items+=(
+            "API host              [$HOST]"
+            "API port              [$PORT]"
+            "Startup timeout       [$STARTUP_TIMEOUT]"
+        )
+
+        # ── ADVANCED (collapsible) ──
+        items+=("▼ Advanced")
+        items+=("  Batch size            [$BATCH]")
+        items+=("  UBatch size           [$UBATCH]")
+        items+=("  Flash Attention       [$FLASH]")
+        items+=("  Temperature           [$TEMP]")
+        items+=("  Top-P                 [$TOP_P]")
+        items+=("  Top-K                 [$TOP_K]")
+        items+=("  Min-P                 [$MIN_P]")
+        items+=("  Reasoning budget      [$REASONING_BUDGET]")
+        items+=("  Max output tokens     [$MAX_OUTPUT_TOKENS]")
+        items+=("  Vision                [$VISION]")
+        items+=("  Projector path        [${MMPROJ_PATH:-auto}]")
+        items+=("  MTP mode              [$MTP_MODE]")
+        items+=("  MTP draft flag        [$MTP_DRAFT_FLAG]")
+        items+=("  MTP draft max         [$MTP_DRAFT_MAX]")
+        items+=("  Uncensored LoRA       [$LORA_ENABLED]")
+        items+=("  LoRA scale            [$LORA_SCALE]")
+        items+=("  LoRA file             [$(basename "$LORA_PATH")]")
+        items+=("  Model root            [$MODEL_ROOT]")
+        items+=("  Server binary         [$SERVER_BIN]")
+
+        items+=("▲ Back to top")
+
+        if [ "$mode" = "load" ]; then
+            items+=("▶ Start with these settings")
+        fi
+
+        items+=("Back")
+
+        local previous
+        previous=$(declare -p HOST PORT STARTUP_TIMEOUT MODEL_ROOT SERVER_BIN RUNTIME_ID RUNTIME_RECOMMENDED)
+        previous="$previous"$'\n'"$(declare -p CTX NGL FLASH BATCH UBATCH PARALLEL CACHE_K CACHE_V VISION MMPROJ_PATH MTP MTP_MODE MTP_DRAFT_MAX MTP_DRAFT_FLAG LORA_ENABLED LORA_SCALE LORA_PATH TEMP TOP_P TOP_K MIN_P REASONING_BUDGET MAX_OUTPUT_TOKENS)"
+
+        local choice
+        choice=$(printf '%s\n' "${items[@]}" | gum choose --height 24)
+
+        case "$choice" in
+
+            # ── Runtime fork selection ──
+            "Runtime fork"*)
+                local rt_ids rt_names selected_id
+                rt_ids=$(runtime_registry_list 2>/dev/null || echo "")
+
+                local -a menu_items=()
+                while IFS= read -r id; do
+                    [ -n "$id" ] || continue
+                    local name
+                    name=$(runtime_display_name "$id" 2>/dev/null || echo "$id")
+                    menu_items+=("$name|$id")
+                done <<< "$rt_ids"
+
+                if [ "${#menu_items[@]}" -eq 0 ]; then
+                    echo "No runtimes registered. Initialize with: ggufly-runtime-registry.sh init"
+                    pause; continue
+                fi
+
+                # Build display list
+                local -a display_items=()
+                local -a id_map=()
+                local idx=0
+                for entry in "${menu_items[@]}"; do
+                    local name="${entry%%|*}"
+                    local id="${entry##*|}"
+                    display_items+=("$name")
+                    id_map[$idx]="$id"
+                    idx=$((idx + 1))
+                done
+
+                # Separator and special actions
+                display_items+=("────────────────────────────")
+                display_items+=("Add runtime folder...")
+                display_items+=("Remove runtime entry...")
+                display_items+=("Refresh runtime folders...")
+                display_items+=("Runtime Management")
+                display_items+=("Back")
+
+                local rt_choice
+                rt_choice=$(printf '%s\n' "${display_items[@]}" | gum choose --height 15) || continue
+
+                case "$rt_choice" in
+                    "Add runtime folder...")
+                        add_runtime_folder_flow
+                        continue
+                        ;;
+                    "Remove runtime entry...")
+                        remove_runtime_entry_flow
+                        continue
+                        ;;
+                    "Refresh runtime folders...")
+                        echo "Refreshing runtime folders..."
+                        local ids
+                        ids=$(runtime_registry_list)
+                        while IFS= read -r id; do
+                            [ -n "$id" ] || continue
+                            local managed
+                            managed=$(runtime_registry_get "$id" "managed" 2>/dev/null || echo "false")
+                            if [ "$managed" != "true" ]; then
+                                # Re-validate external runtime
+                                local folder
+                                folder=$(runtime_folder_expanded "$id" 2>/dev/null) || continue
+                                if [ -d "$folder" ]; then
+                                    local binary
+                                    binary=$("$RUNTIME_REGISTRY" discover "$folder" 2>/dev/null | head -1) || continue
+                                    if [ -x "$binary" ]; then
+                                        runtime_registry_update "$id" "binary" "$binary"
+                                        echo "  Updated: $id -> $binary"
+                                    fi
+                                fi
+                            fi
+                        done <<< "$ids"
+                        "$RUNTIME_REGISTRY" cache-clear 2>/dev/null || true
+                        echo "Runtime refresh complete."
+                        pause; continue
+                        ;;
+                    "Runtime Management")
+                        runtime_management_menu
+                        continue
+                        ;;
+                    "Back"|"")
+                        continue
+                        ;;
+                    *)
+                        # Find the selected runtime ID
+                        local selected_idx=0 found=0
+                        for entry in "${display_items[@]}"; do
+                            if [ "$entry" = "$rt_choice" ]; then
+                                RUNTIME_ID="${id_map[$selected_idx]}"
+                                found=1
+                                break
+                            fi
+                            selected_idx=$((selected_idx + 1))
+                        done
+
+                        if [ "$found" -eq 1 ]; then
+                            # Resolve binary for this runtime
+                            if [ -z "${GGUFLY_SERVER_BIN:-}" ]; then
+                                local new_bin
+                                new_bin=$(resolve_runtime_binary "$RUNTIME_ID" 2>/dev/null || echo "")
+                                if [ -x "$new_bin" ]; then
+                                    SERVER_BIN="$new_bin"
+                                fi
+                            fi
+                            # Probe capabilities (cached)
+                            if [ -x "$RUNTIME_REGISTRY" ]; then
+                                local runtime_bin
+                                runtime_bin=$(resolve_runtime_binary "$RUNTIME_ID" 2>/dev/null || echo "")
+                                if [ -x "$runtime_bin" ]; then
+                                    "$RUNTIME_REGISTRY" probe "$runtime_bin" true >/dev/null 2>&1 || true
+                                fi
+                            fi
+                            echo "Selected runtime: $rt_choice"
+                            pause
+                        fi
+                        ;;
+                esac
+                ;;
+
+            # ── Runtime folder ──
+            "Runtime folder"*)
+                if [ -n "$RUNTIME_ID" ] && [ "$RUNTIME_ID" != "Not selected" ]; then
+                    local folder
+                    folder=$(runtime_registry_get "$RUNTIME_ID" "folder" 2>/dev/null || echo "")
+                    if [ -n "$folder" ]; then
+                        local expanded="${folder/#\~/$HOME}"
+                        local managed
+                        managed=$(runtime_registry_get "$RUNTIME_ID" "managed" 2>/dev/null || echo "false")
+
+                        if [ "$managed" = "true" ]; then
+                            echo "Managed runtime folder: $expanded"
+                            echo "(Managed runtimes cannot be edited directly)"
+                        else
+                            local folder_choice
+                            folder_choice=$(printf 'Show folder\nChange folder\nSelect binary manually\nBack\n' | gum choose || echo "Back")
+                            case "$folder_choice" in
+                                "Show folder")
+                                    echo "Runtime folder: $expanded"
+                                    if [ -d "$expanded" ]; then
+                                        echo "Contents:"
+                                        ls -la "$expanded" 2>/dev/null || true
+                                    else
+                                        echo "Directory does not exist."
+                                    fi
+                                    pause
+                                    ;;
+                                "Change folder")
+                                    local new_folder
+                                    if new_folder=$(gum input --value="$expanded" --placeholder="/path/to/runtime/folder"); then
+                                        new_folder="${new_folder/#\~/$HOME}"
+                                        if [ -d "$new_folder" ]; then
+                                            runtime_registry_update "$RUNTIME_ID" "folder" "$new_folder"
+                                            echo "Folder updated."
+                                            # Re-discover binary
+                                            local new_bin
+                                            new_bin=$("$RUNTIME_REGISTRY" discover "$new_folder" 2>/dev/null | head -1) || {
+                                                echo "No llama-server found in new folder."
+                                                pause; continue
+                                            }
+                                            if [ -x "$new_bin" ]; then
+                                                runtime_registry_update "$RUNTIME_ID" "binary" "$new_bin"
+                                                SERVER_BIN="$new_bin"
+                                                echo "Discovered: $new_bin"
+                                            fi
+                                        else
+                                            echo "Directory not found: $new_folder"
+                                        fi
+                                    fi
+                                    pause
+                                    ;;
+                                "Select binary manually")
+                                    local bin_path
+                                    if bin_path=$(gum input --placeholder="/path/to/llama-server"); then
+                                        bin_path="${bin_path/#\~/$HOME}"
+                                        if [ -x "$bin_path" ]; then
+                                            runtime_registry_update "$RUNTIME_ID" "binary" "$bin_path"
+                                            SERVER_BIN="$bin_path"
+                                            echo "Binary set: $bin_path"
+                                        else
+                                            echo "Not executable: $bin_path"
+                                        fi
+                                    fi
+                                    pause
+                                    ;;
+                            esac
+                        fi
+                    else
+                        echo "No runtime selected."
+                        pause
+                    fi
+                fi
+                ;;
+
+            # ── Regular settings ──
+            "Context"*)
+                edit_input CTX --value="$CTX" --placeholder "8192 / 16384 / 32768 / 65536" ;;
+            "GPU layers"*)
+                edit_input NGL --value="$NGL" --placeholder "99 = full GPU, 0 = CPU" ;;
+            "KV cache K"*)
+                value=$(printf 'f16\nbf16\nf32\nq8_0\nq4_0\nq4_1\nq5_0\nq5_1\niq4_nl\n' | gum choose || true)
+                [ -n "$value" ] && CACHE_K="$value" ;;
+            "KV cache V"*)
+                value=$(printf 'f16\nbf16\nf32\nq8_0\nq4_0\nq4_1\nq5_0\nq5_1\niq4_nl\n' | gum choose || true)
+                [ -n "$value" ] && CACHE_V="$value" ;;
+            "MTP"*)
+                MTP=$(printf 'off\non\n' | gum choose) ;;
+            "Parallel slots"*)
+                edit_input PARALLEL --value="$PARALLEL" ;;
+            "API host"*)
+                edit_input HOST --value="$HOST" ;;
+            "API port"*)
+                edit_input PORT --value="$PORT" ;;
+            "Startup timeout"*)
+                edit_input STARTUP_TIMEOUT --value="$STARTUP_TIMEOUT" ;;
+
+            # ── Advanced settings ──
+            "  Batch size"*)
+                edit_input BATCH --value="$BATCH" ;;
+            "  UBatch size"*)
+                edit_input UBATCH --value="$UBATCH" ;;
+            "  Flash Attention"*)
+                value=$(printf 'on\noff\nauto\n' | gum choose || true)
+                [ -n "$value" ] && FLASH="$value" ;;
+            "  Temperature"*)
+                edit_input TEMP --value="$TEMP" ;;
+            "  Top-P"*)
+                edit_input TOP_P --value="$TOP_P" ;;
+            "  Top-K"*)
+                edit_input TOP_K --value="$TOP_K" ;;
+            "  Min-P"*)
+                edit_input MIN_P --value="$MIN_P" ;;
+            "  Reasoning budget"*)
+                edit_input REASONING_BUDGET --value="$REASONING_BUDGET" --placeholder="-1 unlimited, 0 disabled" ;;
+            "  Max output tokens"*)
+                edit_input MAX_OUTPUT_TOKENS --value="$MAX_OUTPUT_TOKENS" --placeholder="-1 unlimited" ;;
+            "  Vision"*)
+                VISION=$(printf 'off\non\n' | gum choose) ;;
+            "  Projector path"*)
+                edit_input MMPROJ_PATH --value="$MMPROJ_PATH" --placeholder "Empty: auto-detect adjacent" ;;
+            "  MTP mode"*)
+                MTP_MODE=$(printf 'mtp\ndraft-mtp\n' | gum choose) ;;
+            "  MTP draft flag"*)
+                MTP_DRAFT_FLAG=$(printf '%s\n' --spec-draft-n-max --draft-max | gum choose) ;;
+            "  MTP draft max"*)
+                edit_input MTP_DRAFT_MAX --value="$MTP_DRAFT_MAX" ;;
+            "  Uncensored LoRA"*)
+                LORA_ENABLED=$(printf 'off\non\n' | gum choose) ;;
+            "  LoRA scale"*)
+                edit_input LORA_SCALE --value="$LORA_SCALE" ;;
+            "  LoRA file"*)
+                edit_input LORA_PATH --value="$LORA_PATH" ;;
+            "  Model root"*)
+                edit_input MODEL_ROOT --value="$MODEL_ROOT" ;;
+            "  Server binary"*)
+                if [ -n "${GGUFLY_SERVER_BIN:-}" ]; then
+                    echo "GGUFLY_SERVER_BIN controls this session."
+                else
+                    local value
+                    if ! value=$(gum input --value="$SERVER_BIN" --placeholder="/path/to/llama-server"); then continue; fi
+                    valid_input_value SERVER_BIN "$value" || continue
+                    if [ -z "$value" ] || [ ! -f "$value" ] || [ ! -x "$value" ]; then
+                        echo "Choose a valid executable." >&2
+                        pause; continue
+                    fi
+                    SERVER_BIN="$value"
+                fi
+                ;;
+
+            "▶ Start with these settings")
+                validate_settings || { pause; continue; }
+                save_model_profile
+                save_config
+                return 0
+                ;;
+
+            "▼ Advanced"|"▲ Back to top"|"Format"*|"Codec"*|"Model"*|"Backend"*)
+                # Non-interactive display items
+                ;;
+
+            "Back"|"")
+                save_model_profile
+                save_config
+                [ -n "$CURRENT_MODEL" ] || capture_runtime_defaults
+                if [ "$mode" = "load" ]; then return 1; fi
+                return 0
+                ;;
+        esac
+
+        if ! validate_settings; then
+            eval "${previous//declare --/declare -g --}"
+            pause
+            continue
+        fi
+        save_model_profile
+        save_config
+    done
+}
+
+# ══════════════════════════════════════════════
+# ADD RUNTIME FOLDER FLOW
+# ══════════════════════════════════════════════
+add_runtime_folder_flow() {
+    echo ""
+    echo "=== Add Runtime Folder ==="
+    echo "Point to any directory containing a llama-server binary."
+    echo ""
+
+    local folder
+    if ! folder=$(gum input --placeholder="/path/to/llama.cpp/fork"); then return 1; fi
+    [ -n "$folder" ] || { echo "No path entered."; pause; return 1; }
+
+    # Expand ~
+    folder="${folder/#\~/$HOME}"
+
+    if [ ! -d "$folder" ]; then
+        echo "ERROR: Directory does not exist: $folder" >&2
+        pause; return 1
+    fi
+
+    echo "Searching for llama-server in: $folder"
+    echo ""
+
+    # Search for llama-server
+    local candidates=()
+    local candidate
+    for candidate in "$folder/bin/llama-server" "$folder/build/bin/llama-server" "$folder/build/bin/Release/llama-server" "$folder/llama-server"; do
+        if [ -x "$candidate" ] && [ -f "$candidate" ]; then
+            candidates+=("$candidate")
+            echo "  Found: $candidate"
+        fi
+    done
+
+    local chosen_binary=""
+
+    if [ "${#candidates[@]}" -eq 0 ]; then
+        echo ""
+        echo "No llama-server executable found in standard locations."
+        local no_bin_choice
+        no_bin_choice=$(printf 'Select binary manually\nChoose another folder\nBack\n' | gum choose || echo "Back")
+        case "$no_bin_choice" in
+            "Select binary manually")
+                local manual_bin
+                if ! manual_bin=$(gum input --placeholder="/path/to/llama-server"); then return 1; fi
+                manual_bin="${manual_bin/#\~/$HOME}"
+                if [ ! -x "$manual_bin" ]; then
+                    echo "Not executable: $manual_bin"
+                    pause; return 1
+                fi
+                chosen_binary="$manual_bin"
+                ;;
+            *) return 1 ;;
+        esac
+    elif [ "${#candidates[@]}" -eq 1 ]; then
+        chosen_binary="${candidates[0]}"
+        echo "Using: $chosen_binary"
+    else
+        echo ""
+        echo "Multiple candidates found. Choose one:"
+        local bin_choice
+        bin_choice=$(printf '%s\n' "${candidates[@]}" | gum choose) || return 1
+        chosen_binary="$bin_choice"
+    fi
+
+    # Validate binary
+    echo "Validating: $chosen_binary..."
+    if ! timeout 5 "$chosen_binary" --version >/dev/null 2>&1; then
+        echo "WARNING: $chosen_binary does not respond to --version."
+        echo "Continuing anyway..."
+    fi
+
+    # Detect capabilities
+    echo "Probing capabilities..."
+    if [ -x "$RUNTIME_REGISTRY" ]; then
+        "$RUNTIME_REGISTRY" probe "$chosen_binary" true >/dev/null 2>&1 || true
+        "$RUNTIME_REGISTRY" probe-formatted "$chosen_binary" 2>/dev/null || echo "(capability display unavailable)"
+    fi
+
+    echo ""
+    echo "Enter a display name for this runtime:"
+    local rt_name
+    if ! rt_name=$(gum input --placeholder="My Custom Fork"); then return 1; fi
+    [ -n "$rt_name" ] || rt_name="Custom Runtime"
+
+    # Register it
+    if type register_external_runtime &>/dev/null; then
+        local rt_id
+        rt_id=$(register_external_runtime "$folder" "$rt_name" "$chosen_binary" 2>/dev/null) || {
+            echo "Register_external_runtime failed. Falling back to manual registration..."
+
+            # Fallback manual registration
+            local safe_id
+            safe_id=$(echo "$rt_name" | sed 's/[^a-zA-Z0-9._-]/_/g')
+            local registry_dir="${XDG_CONFIG_HOME:-$HOME/.config}/ggufly/runtimes"
+            mkdir -p "$registry_dir"
+            cat > "$registry_dir/$safe_id.conf" <<CONF
+id=$safe_id
+display_name=$rt_name
+folder=$folder
+managed=false
+binary=$chosen_binary
+CONF
+            rt_id="$safe_id"
+        }
+
+        if [ -n "$rt_id" ]; then
+            RUNTIME_ID="$rt_id"
+            echo ""
+            echo "Runtime registered successfully."
+            echo "  Name: $rt_name"
+            echo "  ID: $rt_id"
+            echo "  Binary: $chosen_binary"
+        fi
+    else
+        echo "Runtime registry not available."
+    fi
+
+    pause
+}
+
+# ══════════════════════════════════════════════
+# REMOVE RUNTIME ENTRY FLOW
+# ══════════════════════════════════════════════
+remove_runtime_entry_flow() {
+    echo ""
+    echo "=== Remove Runtime Entry ==="
+    echo "This removes the runtime from PMM's registry."
+    echo "It does NOT delete the runtime folder or binary."
+    echo ""
+
+    local rt_ids
+    rt_ids=$(runtime_registry_list 2>/dev/null || true)
+    [ -n "$rt_ids" ] || { echo "No registered runtimes."; pause; return 1; }
+
+    local -a choices=()
+    local -a id_map=()
+    local idx=0
+    while IFS= read -r id; do
+        [ -n "$id" ] || continue
+        local name
+        name=$(runtime_display_name "$id" 2>/dev/null || echo "$id")
+        local managed
+        managed=$(runtime_registry_get "$id" "managed" 2>/dev/null || echo "false")
+        local label="$name ($id)"
+        [ "$managed" = "true" ] && label="$label [managed]"
+        choices+=("$label")
+        id_map[$idx]="$id"
+        idx=$((idx + 1))
+    done <<< "$rt_ids"
+
+    choices+=("Back")
+
+    local remove_choice
+    remove_choice=$(printf '%s\n' "${choices[@]}" | gum choose --height 15) || return 1
+    [ "$remove_choice" = "Back" ] && return 1
+
+    # Find the ID
+    local target_id=""
+    local i=0
+    for entry in "${choices[@]}"; do
+        if [ "$entry" = "$remove_choice" ]; then
+            target_id="${id_map[$i]}"
+            break
+        fi
+        i=$((i + 1))
+    done
+
+    [ -n "$target_id" ] || return 1
+
+    local managed
+    managed=$(runtime_registry_get "$target_id" "managed" 2>/dev/null || echo "false")
+
+    if [ "$managed" = "true" ]; then
+        echo "Cannot remove built-in runtime entries via this menu."
+        echo "Use 'ggufly-runtime-manager remove $target_id' instead."
+        pause
+        return 1
+    fi
+
+    local folder
+    folder=$(runtime_registry_get "$target_id" "folder" 2>/dev/null || echo "unknown")
+    echo ""
+    echo "Removing: $target_id"
+    echo "  Folder left intact: $folder"
+    echo ""
+
+    if gum confirm "Remove runtime '$target_id' from GGUFly? (folder NOT deleted)"; then
+        "$RUNTIME_REGISTRY" unregister "$target_id" 2>/dev/null || {
+            rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/ggufly/runtimes/$target_id.conf"
+        }
+        echo "Removed from registry."
+        # Clear RUNTIME_ID if it was the one removed
+        if [ "$RUNTIME_ID" = "$target_id" ]; then
+            RUNTIME_ID=""
+        fi
+    fi
+    pause
+}
+
+# ══════════════════════════════════════════════
+# RUNTIME MANAGEMENT MENU
+# ══════════════════════════════════════════════
+runtime_management_menu() {
+    while true; do
+        title
+        printf '%b' "  $C_BOLD$C_WHITE"
+        printf '%s\n' "Runtime Management"
+        printf '%b' "$C_RESET"
+        printf '%b' "$C_DIM$C_GRAY"; sep; printf '%b' "$C_RESET"
+
+        local rt_ids
+        rt_ids=$(runtime_registry_list 2>/dev/null || true)
+
+        local idx=0
+        local -a display_lines=()
+        local -a menu_items=()
+
+        while IFS= read -r id; do
+            [ -n "$id" ] || continue
+            local name managed status
+            name=$(runtime_display_name "$id" 2>/dev/null || echo "$id")
+            managed=$(runtime_registry_get "$id" "managed" 2>/dev/null || echo "false")
+            status=$(runtime_status_for_display "$id" 2>/dev/null || echo "Unknown")
+
+            local status_color
+            case "$status" in
+                "Installed") status_color="$C_GREEN" ;;
+                "Not installed") status_color="$C_YELLOW" ;;
+                "Available") status_color="$C_CYAN" ;;
+                "Missing folder") status_color="$C_RED" ;;
+                *) status_color="$C_GRAY" ;;
+            esac
+
+            local type_label="Managed  "
+            [ "$managed" != "true" ] && type_label="External "
+
+            printf '  %b%-5s%b %-25s %b%s%b %b%s%b\n' \
+                "$C_DIM" "$idx)" "$C_RESET" \
+                "$name" \
+                "$type_label" \
+                "$status_color" "$status" "$C_RESET"
+
+            display_lines[$idx]="$name|$id"
+            idx=$((idx + 1))
+        done <<< "$rt_ids"
+
+        echo
+        printf '%b' "$C_DIM$C_GRAY"; sep; printf '%b' "$C_RESET"
+        echo
+
+        # Build action menu
+        local -a actions=()
+        actions+=("Install runtime...")
+        actions+=("Update runtime...")
+        actions+=("Repair runtime...")
+        actions+=("Remove runtime...")
+        actions+=("Validate external runtime...")
+        actions+=("Validate all external runtimes")
+
+        actions+=("")
+        actions+=("Register external runtime...")
+        actions+=("Show runtime details...")
+        actions+=("Refresh capability cache")
+        actions+=("Back")
+
+        local action
+        action=$(printf '%s\n' "${actions[@]}" | gum choose --height 15) || return 1
+
+        case "$action" in
+            "Install runtime...")
+                # Show only managed runtimes not installed
+                local -a install_choices=()
+                local -a install_ids=()
+                while IFS= read -r id; do
+                    [ -n "$id" ] || continue
+                    local managed
+                    managed=$(runtime_registry_get "$id" "managed" 2>/dev/null || echo "false")
+                    [ "$managed" = "true" ] || continue
+                    local name
+                    name=$(runtime_display_name "$id" 2>/dev/null || echo "$id")
+                    install_choices+=("$name ($id)")
+                    install_ids+=("$id")
+                done <<< "$rt_ids"
+                install_choices+=("Back")
+
+                local install_choice
+                install_choice=$(printf '%s\n' "${install_choices[@]}" | gum choose --height 10) || continue
+                [ "$install_choice" = "Back" ] && continue
+
+                # Find the ID
+                local target_install_id=""
+                local i=0
+                for entry in "${install_choices[@]}"; do
+                    if [ "$entry" = "$install_choice" ]; then
+                        target_install_id="${install_ids[$i]}"
+                        break
+                    fi
+                    i=$((i + 1))
+                done
+
+                if [ -n "$target_install_id" ]; then
+                    echo "Installing $target_install_id..."
+                    "$BACKEND_MANAGER" install "$target_install_id" 2>&1 || echo "Installation failed."
+                    pause
+                fi
+                ;;
+
+            "Update runtime...")
+                local update_choice
+                update_choice=$(printf '%s\n' "Standard llama.cpp" "PrismML / Bonsai" "Mirai S" "Back" | gum choose --height 6) || continue
+                case "$update_choice" in
+                    "Standard llama.cpp") "$BACKEND_MANAGER" install standard 2>&1 ;;
+                    "PrismML / Bonsai") "$BACKEND_MANAGER" install prism 2>&1 ;;
+                    "Mirai S") "$BACKEND_MANAGER" install mirai 2>&1 ;;
+                esac
+                pause
+                ;;
+
+            "Repair runtime...")
+                echo "Repair checks for missing or broken runtime binaries."
+                local repair_choice
+                repair_choice=$(printf '%s\n' "Standard llama.cpp" "PrismML / Bonsai" "Mirai S" "Back" | gum choose --height 6) || continue
+                case "$repair_choice" in
+                    "Standard llama.cpp")
+                        if "$BACKEND_MANAGER" status standard | grep -q "installed"; then
+                            echo "Standard is installed. Reinstalling..."
+                            "$BACKEND_MANAGER" install standard 2>&1 || echo "Reinstall failed."
+                        else
+                            echo "Standard not installed. Install first."
+                        fi
+                        ;;
+                    "PrismML / Bonsai")
+                        if "$BACKEND_MANAGER" status prism | grep -q "installed"; then
+                            "$BACKEND_MANAGER" install prism 2>&1 || echo "Reinstall failed."
+                        else
+                            echo "Prism not installed. Install first."
+                        fi
+                        ;;
+                    "Mirai S")
+                        if "$BACKEND_MANAGER" status mirai | grep -q "installed"; then
+                            "$BACKEND_MANAGER" install mirai 2>&1 || echo "Reinstall failed."
+                        else
+                            echo "Mirai not installed. Install first."
+                        fi
+                        ;;
+                esac
+                pause
+                ;;
+
+            "Remove runtime...")
+                local -a remove_choices=()
+                local -a remove_ids=()
+                while IFS= read -r id; do
+                    [ -n "$id" ] || continue
+                    local managed name
+                    managed=$(runtime_registry_get "$id" "managed" 2>/dev/null || echo "false")
+                    [ "$managed" = "true" ] || continue
+                    name=$(runtime_display_name "$id" 2>/dev/null || echo "$id")
+                    remove_choices+=("$name ($id)")
+                    remove_ids+=("$id")
+                done <<< "$rt_ids"
+                remove_choices+=("Back")
+
+                local remove_choice
+                remove_choice=$(printf '%s\n' "${remove_choices[@]}" | gum choose --height 10) || continue
+
+                local target_remove_id=""
+                local i=0
+                for entry in "${remove_choices[@]}"; do
+                    if [ "$entry" = "$remove_choice" ]; then
+                        target_remove_id="${remove_ids[$i]}"
+                        break
+                    fi
+                    i=$((i + 1))
+                done
+
+                if [ -n "$target_remove_id" ]; then
+                    if gum confirm "Remove $target_remove_id runtime?"; then
+                        "$BACKEND_MANAGER" remove "$target_remove_id" 2>&1
+                    fi
+                fi
+                pause
+                ;;
+
+            "Validate external runtime...")
+                # Pick an external runtime to validate
+                local -a ext_choices=()
+                local -a ext_ids=()
+                while IFS= read -r id; do
+                    [ -n "$id" ] || continue
+                    local managed
+                    managed=$(runtime_registry_get "$id" "managed" 2>/dev/null || echo "false")
+                    [ "$managed" = "true" ] && continue
+                    local name
+                    name=$(runtime_display_name "$id" 2>/dev/null || echo "$id")
+                    ext_choices+=("$name ($id)")
+                    ext_ids+=("$id")
+                done <<< "$rt_ids"
+                [ "${#ext_choices[@]}" -eq 0 ] && { echo "No external runtimes registered."; pause; continue; }
+                ext_choices+=("Back")
+
+                local ext_choice
+                ext_choice=$(printf '%s\n' "${ext_choices[@]}" | gum choose --height 10) || continue
+
+                local target_ext_id=""
+                local i=0
+                for entry in "${ext_choices[@]}"; do
+                    if [ "$entry" = "$ext_choice" ]; then
+                        target_ext_id="${ext_ids[$i]}"
+                        break
+                    fi
+                    i=$((i + 1))
+                done
+
+                if [ -n "$target_ext_id" ]; then
+                    echo "Validating $target_ext_id..."
+                    if [ -x "$RUNTIME_REGISTRY" ]; then
+                        "$RUNTIME_REGISTRY" validate "$target_ext_id" && echo "Valid!" || echo "Validation failed."
+                    fi
+                    pause
+                fi
+                ;;
+
+            "Validate all external runtimes")
+                echo "Validating all external runtimes..."
+                while IFS= read -r id; do
+                    [ -n "$id" ] || continue
+                    local managed
+                    managed=$(runtime_registry_get "$id" "managed" 2>/dev/null || echo "false")
+                    [ "$managed" = "true" ] && continue
+                    local name
+                    name=$(runtime_display_name "$id" 2>/dev/null || echo "$id")
+                    printf '  %-30s ' "$name"
+                    if [ -x "$RUNTIME_REGISTRY" ] && "$RUNTIME_REGISTRY" validate "$id" >/dev/null 2>&1; then
+                        printf 'OK\n'
+                    else
+                        printf 'FAILED\n'
+                    fi
+                done <<< "$rt_ids"
+                pause
+                ;;
+
+            "Register external runtime...")
+                add_runtime_folder_flow
+                ;;
+
+            "Show runtime details...")
+                local -a detail_choices=()
+                local -a detail_ids=()
+                while IFS= read -r id; do
+                    [ -n "$id" ] || continue
+                    local name
+                    name=$(runtime_display_name "$id" 2>/dev/null || echo "$id")
+                    detail_choices+=("$name ($id)")
+                    detail_ids+=("$id")
+                done <<< "$rt_ids"
+                detail_choices+=("Back")
+
+                local detail_choice
+                detail_choice=$(printf '%s\n' "${detail_choices[@]}" | gum choose --height 10) || continue
+
+                local target_detail_id=""
+                local i=0
+                for entry in "${detail_choices[@]}"; do
+                    if [ "$entry" = "$detail_choice" ]; then
+                        target_detail_id="${detail_ids[$i]}"
+                        break
+                    fi
+                    i=$((i + 1))
+                done
+
+                if [ -n "$target_detail_id" ]; then
+                    echo ""
+                    echo "=== Runtime Details: $(runtime_display_name "$target_detail_id" 2>/dev/null || echo "$target_detail_id") ==="
+                    echo "ID: $target_detail_id"
+                    echo "Display name: $(runtime_registry_get "$target_detail_id" "display_name" 2>/dev/null || echo "N/A")"
+                    echo "Managed: $(runtime_registry_get "$target_detail_id" "managed" 2>/dev/null || echo "N/A")"
+                    echo "Folder: $(runtime_folder_expanded "$target_detail_id" 2>/dev/null || echo "N/A")"
+                    echo "Binary: $(runtime_registry_get "$target_detail_id" "binary" 2>/dev/null || echo "Not set")"
+                    echo "Source repo: $(runtime_registry_get "$target_detail_id" "source_repo" 2>/dev/null || echo "N/A")"
+                    echo "Source ref: $(runtime_registry_get "$target_detail_id" "source_ref" 2>/dev/null || echo "N/A")"
+
+                    # Try probing capabilities
+                    local binary
+                    binary=$(resolve_runtime_binary "$target_detail_id" 2>/dev/null || echo "")
+                    if [ -x "$binary" ] && [ -x "$RUNTIME_REGISTRY" ]; then
+                        echo ""
+                        echo "Capabilities:"
+                        "$RUNTIME_REGISTRY" probe-formatted "$binary" 2>/dev/null || echo "(unavailable)"
+                    fi
+
+                    pause
+                fi
+                ;;
+
+            "Refresh capability cache")
+                "$RUNTIME_REGISTRY" cache-clear 2>/dev/null || true
+                echo "Capability cache cleared. Will re-probe on next startup."
+                pause
+                ;;
+
+            "Back"|"")
+                return 0
+                ;;
+        esac
+    done
+}
+
+# ══════════════════════════════════════════════
+# QUICK CHAT
+# ══════════════════════════════════════════════
+quick_test() {
+    title
+    if ! server_health; then
+        printf '%bServer is not running.%b\n' "$C_YELLOW$C_BOLD" "$C_RESET"
+        pause; return
+    fi
+    local prompt
+    prompt=$(gum write --width 80 --height 5 --placeholder "Ask the loaded model something...")
+    [ -n "$prompt" ] || return
+    local payload api_model
+    api_model=$(curl --noproxy '*' -fsS --max-time 5 "$(api_base)/v1/models" | jq -er '.data[0].id') || {
+        echo "Unable to identify the loaded API model." >&2; pause; return 1;
+    }
+    payload=$(jq -n --arg prompt "$prompt" --arg model "$api_model" \
+        '{model: $model, messages: [{role: "user", content: $prompt}], max_tokens: 1024}')
+    echo
+    curl --noproxy '*' --connect-timeout 5 --max-time 300 --fail-with-body -sS \
+        "$(api_base)/v1/chat/completions" \
+        -H 'Content-Type: application/json' -d "$payload" \
+        | jq -r '.error.message // empty, .choices[0].message.reasoning_content // empty, .choices[0].message.content // empty, "", "── Performance ──", "Prompt: \(.timings.prompt_per_second // 0) tok/s", "Decode: \(.timings.predicted_per_second // 0) tok/s", "Tokens: \(.usage.total_tokens // 0)"' \
+        || { echo 'Chat request failed.' >&2; pause; return 1; }
+    pause
+}
+
+# ══════════════════════════════════════════════
+# OTHER FUNCTIONS
+# ══════════════════════════════════════════════
+show_logs() {
+    if [ -f "$LOGFILE" ]; then less +F "$LOGFILE"; else echo "No server log yet."; pause; fi
+}
+
+open_webui() {
+    if ! server_health; then printf '%bServer is not running.%b\n' "$C_YELLOW$C_BOLD" "$C_RESET"; pause; return; fi
+    xdg-open "$(api_base)" >/dev/null 2>&1 &
+}
+
+raw_benchmark() {
+    title
+    if server_pid >/dev/null || server_health; then echo "Stop the loaded model first."; pause; return; fi
+    [ -x "$BENCH_BIN" ] && [ -f "$CURRENT_MODEL" ] || { echo "Benchmark binary or model missing."; pause; return 1; }
+    "$BENCH_BIN" -m "$CURRENT_MODEL" -ngl "$NGL" -fa 1 -p 512 -n 128 -r 3
+    pause
+}
+
+benchmark_model() {
+    while true; do
+        title
+        CHOICE=$(printf '%s\n' "Raw Speed Benchmark" "Back" | gum choose --height 4)
+        case "$CHOICE" in
+            "Raw Speed Benchmark") raw_benchmark ;;
+            "Back"|"") return ;;
+        esac
+    done
+}
+
+# ══════════════════════════════════════════════
+# MAIN MENU
+# ══════════════════════════════════════════════
+main_menu() {
+    while true; do
+        title
+
+        local running
+        running=$(runtime_status)
+        local model_name="${CURRENT_MODEL:+$(basename "$CURRENT_MODEL")}"
+
+        printf '  %b%s%b\n' "$C_DIM" "MODEL" "$C_RESET"
+        printf '  %-14s ' "Status"; colored_status "$running"; printf '\n'
+
+        if [ -n "$model_name" ]; then
+            printf '  %-14s %b%s%b\n' "Name" "$C_CYAN" "$model_name" "$C_RESET"
+        fi
+
+        # Backend
+        local backend_color="$C_GREEN"
+        printf '  %-14s %b%s%b\n' "Backend" "$backend_color" "llama.cpp" "$C_RESET"
+
+        # Runtime
+        if [ -n "$RUNTIME_ID" ] && [ "$RUNTIME_ID" != "Not selected" ]; then
+            local rt_display; rt_display=$(runtime_display_name "$RUNTIME_ID" 2>/dev/null || echo "$RUNTIME_ID")
+            printf '  %-14s %s\n' "Runtime" "$rt_display"
+        fi
+
+        # Codec
+        if [ -n "$CURRENT_MODEL" ]; then
+            local codec; codec=$(model_codec "$CURRENT_MODEL")
+            [ -n "$codec" ] && printf '  %-14s %b%s%b\n' "Codec" "$C_MAGENTA" "$codec" "$C_RESET"
+        fi
+
+        # Quick summary
+        if [ -n "$CURRENT_MODEL" ]; then
+            printf '  %-14s %s\n' "Context" "$CTX"
+            printf '  %-14s %s\n' "GPU layers" "$NGL"
+            printf '  %-14s %s\n' "MTP" "$MTP"
+            printf '  %-14s %s\n' "Port" "$PORT"
+        fi
+
+        if [ -n "${LAST_ACTION:-}" ]; then
+            local action_color="$C_GREEN"
+            [[ "$LAST_ACTION" == *failed* ]] && action_color="$C_YELLOW"
+            printf '%b' "$C_DIM$C_GRAY"; sep; printf '%b' "$C_RESET"
+            printf '  %b%s%b\n' "$action_color$C_DIM" "$LAST_ACTION" "$C_RESET"
+        fi
+
+        printf '%b' "$C_DIM$C_GRAY"; sep; printf '%b' "$C_RESET"
+
+        local choice
+        choice=$(printf '%s\n' \
+            "▶ Load / Switch Model" \
+            "⚙ Settings" \
+            "● Status" \
+            "💬 Quick Chat" \
+            "🌐 Web UI" \
+            "🔌 API Info" \
+            "🔧 Runtime Management" \
+            "📊 GPU / RAM" \
+            "⚡ Benchmark" \
+            "📜 Logs" \
+            "■ Stop Model" \
+            "Exit" \
+            | gum choose --height 15)
+
+        case "$choice" in
+            "▶ Load / Switch Model") switch_model ;;
+            "⚙ Settings")
+                if [ -n "$CURRENT_MODEL" ] && { [ -f "$CURRENT_MODEL" ] || [ -d "$CURRENT_MODEL" ]; }; then load_model_profile; fi
+                settings_menu edit
+                ;;
+            "● Status") status_screen ;;
+            "💬 Quick Chat") quick_test ;;
+            "🌐 Web UI") open_webui ;;
+            "🔌 API Info") api_ready_view ;;
+            "🔧 Runtime Management") runtime_management_menu ;;
+            "📊 GPU / RAM") memory_status; pause ;;
+            "⚡ Benchmark") benchmark_model ;;
+            "📜 Logs") show_logs ;;
+            "■ Stop Model")
+                if server_pid >/dev/null; then
+                    gum confirm "Stop the managed model?" && stop_server
+                else
+                    echo "No managed model to stop."
+                fi
+                pause
+                ;;
+            "Exit"|"") exit 0 ;;
+        esac
+    done
+}
+
+# ══════════════════════════════════════════════
+# COMMAND LINE
+# ══════════════════════════════════════════════
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    case "${1:-}" in
+        --version) echo "$VERSION" ;;
+        --help) echo "Usage: ggufly [--scan|--gpu|--info MODEL|--dry-run MODEL|--logs|--check|--api-ready|--state|--clear-state]" ;;
+        --scan) scan_models ;;
+        --gpu) gpu_info ;;
+        --info) model_info "${2:?model path required}" ;;
+        --dry-run)
+            CURRENT_MODEL="${2:?model path required}"
+            load_model_profile
+            preflight || exit 1
+            printf '%q ' "${SERVER_ARGS[@]}"; printf '\n' ;;
+        --logs) show_logs ;;
+        --check)
+            [ -z "$CURRENT_MODEL" ] || load_model_profile
+            preflight ;;
+        --api-ready) api_ready_status ;;
+        --state) runtime_state_status ;;
+        --clear-state) clear_stale_state ;;
+        "")
+            for dependency in gum curl jq less find sha256sum python3 flock timeout; do
+                command -v "$dependency" >/dev/null || { echo "Missing dependency: $dependency" >&2; exit 1; }
+            done
+            save_config
+            main_menu ;;
+        *) echo "Unknown option: $1" >&2; exit 2 ;;
+    esac
+fi

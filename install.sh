@@ -1,17 +1,11 @@
 #!/usr/bin/env bash
-# install.sh — PMM 3.4.0 Bootstrap Installer
+# install.sh — GGUFly 1.0.0-dev Bootstrap Installer
 #
-# Two installation modes:
-#
-# 1. ONLINE (default, small download ~200 KB):
-#    Installs PMM scripts only. Backends are downloaded on first use.
-#
-# 2. OFFLINE (full archive, ~130 MB):
-#    Self-contained package with PMM + pre-downloaded llama.cpp backend.
-#    vLLM is always downloaded on first use (too large to bundle).
+# Installs GGUFly: GGUF-focused, runtime-registry architecture,
+# llama.cpp managed-runtime backends (standard/prism/mirai).
 #
 # Usage:
-#   ./install.sh                    # Online bootstrap (PMM scripts only)
+#   ./install.sh                    # Online bootstrap (GGUFly scripts only)
 #   ./install.sh --offline          # Self-contained archive mode
 #   ./install.sh --help             # Show help
 #
@@ -20,19 +14,18 @@ set -euo pipefail
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 PREFIX="${PREFIX:-$HOME/.local}"
 PMM_BIN="$PREFIX/bin"
-BACKEND_LIB="$PREFIX/lib/prism-llama"
-CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/prism-model-manager"
-STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/prism-model-manager"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/ggufly"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/ggufly"
 DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
-BACKENDS_DIR="$DATA_HOME/prism-model-manager/backends"
-VERSION="3.4.0"
+BACKENDS_DIR="$DATA_HOME/ggufly/backends"
+VERSION="1.0.0-dev"
 
 OFFLINE_MODE=0
 for arg in "$@"; do
     case "$arg" in
         --offline) OFFLINE_MODE=1 ;;
         --help)
-            echo "Prism Model Manager $VERSION Installer"
+            echo "GGUFly $VERSION Installer"
             echo ""
             echo "Usage: $0 [--offline] [--help]"
             echo ""
@@ -43,7 +36,7 @@ for arg in "$@"; do
     esac
 done
 
-echo "=== Prism Model Manager $VERSION Installer ==="
+echo "=== GGUFly $VERSION Installer ==="
 echo "Mode:      $([ "$OFFLINE_MODE" = 1 ] && echo 'OFFLINE (bundled backend)' || echo 'ONLINE (download backends on first use)')"
 echo "Prefix:    $PREFIX"
 echo "Root:      $ROOT"
@@ -83,12 +76,12 @@ echo "Dependencies:   OK"
 echo ""
 
 # Existing check
-EXISTING_PMM="$PMM_BIN/prism-model-manager"
-if [ -f "$EXISTING_PMM" ] || [ -L "$EXISTING_PMM" ]; then
-    CURRENT_VER=$("$EXISTING_PMM" --version 2>/dev/null || echo "unknown")
-    echo "Existing PMM installation detected: $EXISTING_PMM (v$CURRENT_VER)"
+EXISTING_GGUFLY="$PMM_BIN/ggufly"
+if [ -f "$EXISTING_GGUFLY" ] || [ -L "$EXISTING_GGUFLY" ]; then
+    CURRENT_VER=$("$EXISTING_GGUFLY" --version 2>/dev/null || echo "unknown")
+    echo "Existing GGUFly installation detected: $EXISTING_GGUFLY (v$CURRENT_VER)"
     if command -v gum >/dev/null 2>&1; then
-        if ! gum confirm "Upgrade to PMM v$VERSION?"; then
+        if ! gum confirm "Upgrade to GGUFly v$VERSION?"; then
             echo "Installation cancelled."
             exit 0
         fi
@@ -100,17 +93,21 @@ fi
 
 # ── 2. Create directories ─────────────────────
 
-mkdir -p "$PMM_BIN" "$BACKEND_LIB" "$CONFIG_DIR" "$STATE_DIR" \
-    "$CONFIG_DIR/model-profiles" "$BACKENDS_DIR" "$BACKENDS_DIR/llama.cpp" \
+mkdir -p "$PMM_BIN" "$CONFIG_DIR" "$STATE_DIR" \
+    "$CONFIG_DIR/model-profiles" \
+    "$BACKENDS_DIR/llama.cpp/standard" \
+    "$BACKENDS_DIR/llama.cpp/prism" \
+    "$BACKENDS_DIR/llama.cpp/mirai" \
     "$STATE_DIR/downloads"
 
-# ── 3. Install PMM core files ─────────────────
+# ── 3. Install core files ─────────────────
 
-echo "--- Installing PMM core ---"
+echo "--- Installing core ---"
 
-for name in prism-model-manager prism-backend-manager \
-            prism-backend-detect.py prism-model-detect.py \
-            prism-lora-ab-score.py prism-gguf-info.py prism-backend-info.py; do
+for name in ggufly ggufly-runtime-manager \
+            ggufly-runtime-registry.sh \
+            ggufly-model-detect.py \
+            ggufly-gguf-info.py ggufly-backend-info.py; do
     src="$ROOT/bin/$name"
     if [ -f "$src" ]; then
         install -m 755 "$src" "$PMM_BIN/$name"
@@ -121,28 +118,30 @@ for name in prism-model-manager prism-backend-manager \
 done
 
 # Compatibility manifest
-COMPAT_DEST="$PREFIX/share/prism-model-manager"
+COMPAT_DEST="$PREFIX/share/ggufly"
 mkdir -p "$COMPAT_DEST"
 if [ -f "$ROOT/compatibility.json" ]; then
     install -m 644 "$ROOT/compatibility.json" "$COMPAT_DEST/compatibility.json"
     echo "  Installed: $COMPAT_DEST/compatibility.json"
 fi
 
-# Symlink
-ln -sf "$PMM_BIN/prism-model-manager" "$PMM_BIN/pmm"
-echo "  Created:    $PMM_BIN/pmm -> prism-model-manager"
+# Symlinks — primary CLI + convenience aliases
+ln -sf "$PMM_BIN/ggufly" "$PMM_BIN/ggfly"
+echo "  Created:    $PMM_BIN/ggfly -> ggufly"
+ln -sf "$PMM_BIN/ggufly" "$PMM_BIN/pmm"
+echo "  Created:    $PMM_BIN/pmm -> ggufly (deprecated alias)"
 
 # Desktop launcher
-LAUNCHER_SCRIPT="$PMM_BIN/prism-model-manager-launcher"
+LAUNCHER_SCRIPT="$PMM_BIN/ggufly-launcher"
 cat > "$LAUNCHER_SCRIPT" << 'LAUNCHER'
 #!/usr/bin/env bash
-PMM="$HOME/.local/bin/prism-model-manager"
+PMM="$HOME/.local/bin/ggufly"
 for term in ghostty kitty alacritty wezterm foot gnome-terminal; do
     if command -v "$term" >/dev/null 2>&1; then
         exec "$term" -e "$PMM" 2>/dev/null || exec "$term" "$PMM"
     fi
 done
-notify-send "Prism Model Manager" "Run 'pmm' from your terminal."
+notify-send "GGUFly" "Run 'ggufly' from your terminal."
 exit 1
 LAUNCHER
 chmod 755 "$LAUNCHER_SCRIPT"
@@ -152,69 +151,68 @@ echo "  Installed:  $LAUNCHER_SCRIPT"
 APPS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 mkdir -p "$APPS_DIR"
 for variant in "" "-terminal"; do
-    cat > "$APPS_DIR/prism-model-manager${variant}.desktop" << DESKTOP
+    cat > "$APPS_DIR/ggufly${variant}.desktop" << DESKTOP
 [Desktop Entry]
 Type=Application
-Name=Prism Model Manager${variant:+ (Terminal)}
-GenericName=Local AI Model Manager
-Comment=Manage LLM models with integrated backend installation
-Exec=${variant:+$PMM_BIN/prism-model-manager}${variant:-$LAUNCHER_SCRIPT}
+Name=GGUFly${variant:+ (Terminal)}
+GenericName=GGUF Model Manager
+Comment=Manage GGUF models and llama.cpp runtimes
+Exec=${variant:+$PMM_BIN/ggufly}${variant:-$LAUNCHER_SCRIPT}
 Icon=utilities-terminal
 Terminal=${variant:+true}${variant:-false}
 Categories=Development;Utility;
-Keywords=LLM;AI;llama.cpp;vLLM;Mirai;
+Keywords=GGUF;LLM;AI;llama.cpp;
 DESKTOP
 done
 echo "  Installed:  Desktop entries"
 
-# ── 4. Offline: bundled llama.cpp backend ─────
+# ── 4. Initialize runtime registry ────────────
+
+if [ -x "$PMM_BIN/ggufly-runtime-registry.sh" ]; then
+    "$PMM_BIN/ggufly-runtime-registry.sh" init 2>/dev/null || true
+    echo "  Initialized: Runtime registry"
+fi
+
+# ── 5. Offline: bundled llama.cpp backend ─────
 
 if [ "$OFFLINE_MODE" = 1 ]; then
     echo ""
     echo "--- Installing bundled llama.cpp backend ---"
 
     if [ -f "$ROOT/lib/llama-server" ]; then
-        install -m 755 "$ROOT/lib/llama-server" "$BACKENDS_DIR/llama.cpp/llama-server"
-        echo "  Installed: $BACKENDS_DIR/llama.cpp/llama-server"
+        install -m 755 "$ROOT/lib/llama-server" "$BACKENDS_DIR/llama.cpp/standard/current/bin/llama-server"
+        echo "  Installed: $BACKENDS_DIR/llama.cpp/standard/current/bin/llama-server"
 
         # Copy shared libraries
         for lib in "$ROOT"/lib/*.so* "${ROOT}"/lib/*.so.*; do
             [ -f "$lib" ] || continue
-            install -m 644 "$lib" "$BACKENDS_DIR/llama.cpp/"
+            install -m 644 "$lib" "$BACKENDS_DIR/llama.cpp/standard/current/bin/"
         done
         echo "  Installed: Shared libraries"
 
         # Verify
-        if "$BACKENDS_DIR/llama.cpp/llama-server" --version >/dev/null 2>&1; then
+        if "$BACKENDS_DIR/llama.cpp/standard/current/bin/llama-server" --version >/dev/null 2>&1; then
             echo "  Backend: OK"
         else
             echo "  WARNING: Backend may have missing dependencies."
-            ldd "$BACKENDS_DIR/llama.cpp/llama-server" 2>&1 | grep "not found" || true
+            ldd "$BACKENDS_DIR/llama.cpp/standard/current/bin/llama-server" 2>&1 | grep "not found" || true
         fi
     else
         echo "  WARNING: llama-server not found in archive (lib/)."
-        echo "  Backend will be downloaded on first use."
+        echo "  Backend will be downloaded on first use via: ggufly-runtime-manager install standard"
     fi
 fi
 
-# ── 5. Create default config ─────────────────
+# ── 6. Create default config ─────────────────
 
 CONFIG="$CONFIG_DIR/config.env"
 if [ ! -f "$CONFIG" ]; then
     cat > "$CONFIG" << CONFIGEOF
-# Prism Model Manager $VERSION — Configuration
+# GGUFly $VERSION — Configuration
 # Generated by installer on $(date -Iseconds)
 
-# Model directory — set this to your GGUF or HuggingFace model location
-MODEL_ROOT=${PMM_MODEL_ROOT:-${DATA_HOME}/prism-model-manager/models}
-
-# Runtime paths
-SERVER_BIN=${BACKENDS_DIR}/llama.cpp/llama-server
-PRISM_ROOT=${BACKENDS_DIR}/llama.cpp
-
-# Backend management (managed by PMM — do not edit manually)
-BACKEND=Auto
-PLUGIN=Auto
+# Model directory — set this to your GGUF model location
+MODEL_ROOT=${GGUFLY_MODEL_ROOT:-${PMM_MODEL_ROOT:-$HOME/Models}}
 
 # API
 HOST=127.0.0.1
@@ -251,9 +249,6 @@ LORA_PATH=
 # Advanced
 MAX_OUTPUT_TOKENS=-1
 REASONING_BUDGET=-1
-
-# vLLM
-VLLM_GPU_MEMORY_UTIL=0.90
 CONFIGEOF
     chmod 600 "$CONFIG"
     echo "  Created:    $CONFIG (default config)"
@@ -261,26 +256,28 @@ else
     echo "  Found:      $CONFIG (existing config preserved)"
 fi
 
-# ── 6. PATH reminder ────────────────────────
+# ── 7. PATH reminder ────────────────────────
 
 echo ""
 echo "=== Installation Complete ==="
 echo ""
-echo "Run:  prism-model-manager"
+echo "Run:  ggufly"
 echo "Or:   pmm"
 echo ""
 echo "To add to PATH:"
 echo "  echo 'export PATH=\"\$PATH:$PMM_BIN\"' >> ~/.bashrc"
 echo "  export PATH=\"\$PATH:$PMM_BIN\""
 echo ""
-echo "First-time setup:"
-echo "  1. Set your model directory in Settings"
-echo "  2. Select a model"
-echo "  3. PMM will auto-download the required backend"
+echo "Quick start:"
+echo "  1. Set your model directory in Settings -> Advanced -> Model root"
+echo "  2. Install a runtime: ggufly-runtime-manager install standard"
+echo "  3. Select a model and a runtime fork"
+echo "  4. Start the model"
 echo ""
 echo "Backend management:"
-echo "  prism-backend-manager status          # Show backend status"
-echo "  prism-backend-manager install vllm     # Install vLLM manually"
-echo "  prism-backend-manager remove llama.cpp # Remove llama.cpp"
+echo "  ggufly-runtime-manager status           # Show installed runtimes"
+echo "  ggufly-runtime-manager install standard  # Install standard llama.cpp"
+echo "  ggufly-runtime-manager install prism     # Install PrismML/Bonsai fork"
+echo "  ggufly-runtime-manager install mirai     # Install Mirai S fork"
 echo ""
 echo "Uninstall:  $ROOT/uninstall.sh"

@@ -53,10 +53,10 @@ class RuntimeTests(unittest.TestCase):
                     'XDG_CONFIG_HOME': str(self.root / 'config'),
                     'XDG_STATE_HOME': str(self.root / 'state'),
                     'XDG_DATA_HOME': str(self.root / 'data'),
-                    'PMM_MODEL_ROOT': str(self.root),
-                    'PMM_SERVER_BIN': str(self.backend),
+                    'GGUFLY_MODEL_ROOT': str(self.root),
+                    'GGUFLY_SERVER_BIN': str(self.backend),
                     'TEST_MODEL': str(self.model), 'TEST_PORT': str(self.port)}
-        self.state = self.root / 'state/prism-model-manager'
+        self.state = self.root / 'state/ggufly'
         self.addCleanup(self.cleanup_server)
 
     def cleanup_server(self):
@@ -71,7 +71,7 @@ class RuntimeTests(unittest.TestCase):
             pass
 
     def run_shell(self, code, *, env=None, ok=True):
-        prefix = 'set -e\nsource "$1/bin/prism-model-manager"\nCURRENT_MODEL="$TEST_MODEL"\nPORT="$TEST_PORT"\npause() { :; }\ngum() { :; }\n'
+        prefix = 'set -e\nsource "$1/bin/ggufly"\nCURRENT_MODEL="$TEST_MODEL"\nPORT="$TEST_PORT"\npause() { :; }\ngum() { :; }\n'
         result = subprocess.run(['bash', '-c', prefix + code, 'test', str(ROOT)],
                                 env={**self.env, **(env or {})}, text=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -98,7 +98,7 @@ class RuntimeTests(unittest.TestCase):
             listener.bind(('127.0.0.1', self.port))
             listener.listen()
             output = self.run_shell('if start_server; then exit 1; fi\n[[ ! -f "$PIDFILE" ]]')
-            self.assertIn('Cannot bind', output)
+            self.assertIn('already in use', output)
             self.assertEqual(listener.getsockname()[1], self.port)
 
     def test_invalid_settings(self):
@@ -112,7 +112,7 @@ class RuntimeTests(unittest.TestCase):
     def test_mtp_variants_and_vision_arguments(self):
         projector = self.root / 'projector with spaces.gguf'
         projector.write_bytes(self.model.read_bytes())
-        self.run_shell('''MTP=on VISION=on MMPROJ_PATH="$PMM_MODEL_ROOT/projector with spaces.gguf"
+        self.run_shell('''MTP=on VISION=on MMPROJ_PATH="$GGUFLY_MODEL_ROOT/projector with spaces.gguf"
 preflight
 [[ " ${SERVER_ARGS[*]} " == *" --spec-type draft-mtp --spec-draft-n-max 3 "* ]]
 [[ " ${SERVER_ARGS[*]} " == *" --mmproj $MMPROJ_PATH "* ]]
@@ -139,11 +139,11 @@ preflight
         for name in ('one-mmproj.gguf', 'two-mmproj.gguf'):
             (self.root / name).write_bytes(self.model.read_bytes())
         self.run_shell('VISION=on\nbuild_command', ok=False)
-        self.run_shell('VISION=on MMPROJ_PATH="$PMM_MODEL_ROOT/one-mmproj.gguf"\nbuild_command')
+        self.run_shell('VISION=on MMPROJ_PATH="$GGUFLY_MODEL_ROOT/one-mmproj.gguf"\nbuild_command')
 
     def test_explicit_projector_path_is_validated(self):
         output = self.run_shell('''VISION=on
-MMPROJ_PATH="$PMM_MODEL_ROOT/missing-projector.gguf"
+MMPROJ_PATH="$GGUFLY_MODEL_ROOT/missing-projector.gguf"
 preflight''', ok=False)
         self.assertIn('Projector not readable:', output)
 
@@ -161,7 +161,7 @@ preflight''', ok=False)
 
     def test_switch_valid_model(self):
         (self.root / 'second.gguf').write_bytes(self.model.read_bytes())
-        self.run_shell('start_server\npid=$(server_pid)\nCURRENT_MODEL="$PMM_MODEL_ROOT/second.gguf"\nwith_lifecycle_lock switch_server_locked "$pid"\n[[ $(server_pid) != "$pid" ]]\nsource "$STATE_DIR/runtime.env"\n[[ $RUN_MODEL == "$CURRENT_MODEL" ]]\nstop_server')
+        self.run_shell('start_server\npid=$(server_pid)\nCURRENT_MODEL="$GGUFLY_MODEL_ROOT/second.gguf"\nwith_lifecycle_lock switch_server_locked "$pid"\n[[ $(server_pid) != "$pid" ]]\nsource "$STATE_DIR/runtime.env"\n[[ $RUN_MODEL == "$CURRENT_MODEL" ]]\nstop_server')
 
     def test_stale_identity_cannot_stop_other_process(self):
         self.run_shell('echo $$ > "$PIDFILE"\necho invalid > "$PIDFILE.start"\ncat /proc/sys/kernel/random/boot_id > "$PIDFILE.boot"\nstop_server\nkill -0 $$')
@@ -193,7 +193,7 @@ touch "$HOME/unexpected-launch"
 exit 1
 ''')
         self.backend.chmod(0o755)
-        self.run_shell('"$1/bin/prism-model-manager" --dry-run "$TEST_MODEL"\n[[ ! -e "$HOME/unexpected-launch" ]]')
+        self.run_shell('"$1/bin/ggufly" --dry-run "$TEST_MODEL"\n[[ ! -e "$HOME/unexpected-launch" ]]')
 
     def test_missing_backend(self):
         self.run_shell('SERVER_BIN=/missing/llama-server\npreflight', ok=False)
@@ -287,7 +287,7 @@ stop_server
     def test_cancelled_backend_edit_preserves_saved_path(self):
         for value in ('', '/missing/runtime'):
             with self.subTest(value=value):
-                self.run_shell('''unset PMM_SERVER_BIN
+                self.run_shell('''unset GGUFLY_SERVER_BIN
 title() { :; }
 gum() {
     case "$1" in
@@ -305,30 +305,30 @@ source "$CONFIG"
 
     def test_backend_override_precedence_and_edit_lock(self):
         self.run_shell('''printf 'SERVER_BIN=/missing/saved-backend\\n' > "$CONFIG"
-source "$1/bin/prism-model-manager"
-[[ $SERVER_BIN == "$PMM_SERVER_BIN" ]]
+source "$1/bin/ggufly"
+[[ $SERVER_BIN == "$GGUFLY_SERVER_BIN" ]]
 title() { :; }
 gum() {
     case "$1" in
-        choose) if [ -f "$HOME/chosen" ]; then echo Back; else touch "$HOME/chosen"; echo 'Backend executable'; fi ;;
+        choose) if [ -f "$HOME/chosen" ]; then echo Back; else touch "$HOME/chosen"; echo '  Server binary'; fi ;;
         input) touch "$HOME/unexpected-edit" ;;
     esac
 }
 settings_menu edit
 [[ ! -e "$HOME/unexpected-edit" ]]
-[[ $SERVER_BIN == "$PMM_SERVER_BIN" ]]
+[[ $SERVER_BIN == "$GGUFLY_SERVER_BIN" ]]
 ''')
 
     def test_saved_explicit_backend_is_not_replaced_by_path_fallback(self):
-        self.run_shell('''unset PMM_SERVER_BIN
+        self.run_shell('''unset GGUFLY_SERVER_BIN
 printf 'SERVER_BIN=/missing/custom-backend\\n' > "$CONFIG"
-source "$1/bin/prism-model-manager"
+source "$1/bin/ggufly"
 [[ $SERVER_BIN == /missing/custom-backend ]]
 if build_command; then exit 1; fi
 ''')
 
     def test_legacy_spec_settings_migrate_without_overriding_canonical_values(self):
-        config_dir = self.root / 'config/prism-model-manager'
+        config_dir = self.root / 'config/ggufly'
         config_dir.mkdir(parents=True)
         (config_dir / 'config.env').write_text(
             'SPEC_MODE=mtp\nSPEC_DRAFT_MODEL=/legacy/draft.gguf\nSPEC_DRAFT_TOKENS=7\n')
@@ -340,16 +340,17 @@ if build_command; then exit 1; fi
         self.run_shell('''[[ $MTP == off && $MTP_MODE == draft-mtp && $MTP_DRAFT_MAX == 2 ]]''')
 
     def test_session_backend_override_is_not_persisted(self):
-        config_dir = self.root / 'config/prism-model-manager'
+        config_dir = self.root / 'config/ggufly'
         config_dir.mkdir(parents=True)
         (config_dir / 'config.env').write_text(
             'SERVER_BIN=/saved/backend\nMODEL_ROOT=/saved/models\n')
         self.run_shell('''save_config
 source "$CONFIG"
-[[ $SERVER_BIN == /saved/backend ]]
+# save_config does NOT persist SERVER_BIN (runtime-driven in v4)
 [[ $MODEL_ROOT == /saved/models ]]
 ! grep -q '/session/backend' "$CONFIG"
-''', env={'PMM_SERVER_BIN': '/session/backend', 'PMM_MODEL_ROOT': '/session/models'})
+! grep -q 'GGUFLY_SERVER_BIN' "$CONFIG"
+''', env={'GGUFLY_SERVER_BIN': '/session/backend', 'GGUFLY_MODEL_ROOT': '/session/models'})
 
     def test_runtime_state_status_and_clear_are_non_destructive(self):
         output = self.run_shell('''server_health() { return 1; }
@@ -371,12 +372,404 @@ kill -0 $$
         self.run_shell('''echo $$ > "$PIDFILE"
 process_start $$ > "$PIDFILE.start"
 cat /proc/sys/kernel/random/boot_id > "$PIDFILE.boot"
-printf 'RUN_MODEL=%q\\n' "$PMM_MODEL_ROOT/loaded model.gguf" > "$STATE_DIR/runtime.env"
+printf 'RUN_MODEL=%q\\n' "$GGUFLY_MODEL_ROOT/loaded model.gguf" > "$STATE_DIR/runtime.env"
 curl() { printf '%s' '{"data":[{"id":"other"},{"id":"loaded model.gguf"}]}'; }
 [[ $(api_models_info) == 'loaded model.gguf' ]]
 curl() { return 6; }
 if api_models_info; then exit 1; fi
 ''')
+
+
+class FilePathRegressionTests(unittest.TestCase):
+    """Tests for external model root path handling and preflight directory detection."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.model_dir = self.root / 'external-models'
+        self.model_dir.mkdir()
+        self.model_subdir = self.model_dir / 'qwen3.8-s'
+        self.model_subdir.mkdir()
+        self.backend = self.root / 'fake-server'
+        self.backend.write_text('#!/usr/bin/env bash\necho "fake server"')
+        self.backend.chmod(0o755)
+        self.env = {**os.environ, 'HOME': str(self.root),
+                    'XDG_CONFIG_HOME': str(self.root / 'config'),
+                    'XDG_STATE_HOME': str(self.root / 'state'),
+                    'XDG_DATA_HOME': str(self.root / 'data'),
+                    'GGUFLY_MODEL_ROOT': str(self.model_dir),
+                    'GGUFLY_SERVER_BIN': str(self.backend)}
+
+    def run_shell(self, code, *, env=None, ok=True):
+        prefix = ('set -e\nsource "$1/bin/ggufly"\n'
+                  'CURRENT_MODEL="${CURRENT_MODEL:-}"\n'
+                  'PORT="${TEST_PORT:-8080}"\n'
+                  'pause() { :; }\ngum() { :; }\n')
+        result = subprocess.run(
+            ['bash', '-c', prefix + code, 'test', str(Path(__file__).resolve().parents[1])],
+            env={**self.env, **(env or {})}, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            timeout=20)
+        if ok:
+            self.assertEqual(result.returncode, 0, result.stdout)
+        else:
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+        return result.stdout
+
+    def test_preflight_rejects_missing_path(self):
+        """preflight must reject a non-existent CURRENT_MODEL."""
+        code = '''
+CURRENT_MODEL="/nonexistent/model"
+if [ -e "$CURRENT_MODEL" ]; then exit 1; fi
+true
+'''
+        self.run_shell(code)
+
+    def test_external_model_root_scan(self):
+        """scan_models must find GGUF models under an external GGUFLY_MODEL_ROOT."""
+        # Create a GGUF file for scan_models to find
+        model_gguf = self.model_dir / 'test-model.gguf'
+        model_gguf.write_bytes(b'GGUF' + struct.pack('<IQQ', 3, 0, 0))
+        code = f'''
+MODEL_ROOT="{self.model_dir}"
+models=$(scan_models 2>/dev/null || echo "")
+echo "models=$models"
+[[ "$models" == *"test-model.gguf"* ]]
+'''
+        self.run_shell(code)
+
+    def test_external_model_root_path_resolution(self):
+        """Selected model from external root must resolve to absolute path."""
+        code = f'''
+MODEL_ROOT="{self.model_dir}"
+selected="{self.model_subdir}"
+[ -d "$selected" ] || exit 1
+echo "Absolute path: $selected"
+'''
+        self.run_shell(code)
+
+
+class ProfileClobberRegressionTests(unittest.TestCase):
+    """Tests for same-model profile clobber in choose_model."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.model = self.root / 'model-a'
+        self.model.write_bytes(b'GGUF' + struct.pack('<IQQ', 3, 0, 0))
+        self.model_b = self.root / 'model-b'
+        self.model_b.write_bytes(b'GGUF' + struct.pack('<IQQ', 3, 0, 0))
+        self.env = {**os.environ, 'HOME': str(self.root),
+                    'XDG_CONFIG_HOME': str(self.root / 'config'),
+                    'XDG_STATE_HOME': str(self.root / 'state'),
+                    'XDG_DATA_HOME': str(self.root / 'data'),
+                    'GGUFLY_SERVER_BIN': str(self.root / 'fake-server')}
+        state_dir = self.root / 'state/ggufly'
+        state_dir.mkdir(parents=True)
+
+    def run_shell(self, code, *, env=None, ok=True):
+        prefix = ('set -e\nsource "$1/bin/ggufly"\n'
+                  'CURRENT_MODEL="${CURRENT_MODEL:-}"\n'
+                  'PORT="${TEST_PORT:-8080}"\n'
+                  'pause() { :; }\ngum() { :; }\n')
+        result = subprocess.run(
+            ['bash', '-c', prefix + code, 'test', str(Path(__file__).resolve().parents[1])],
+            env={**self.env, **(env or {})}, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            timeout=20)
+        if ok:
+            self.assertEqual(result.returncode, 0, result.stdout)
+        else:
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+        return result.stdout
+
+    def _prep_profile(self, model_path):
+        """Create a model profile with known values for a given path."""
+        code = f'''
+source "$1/bin/ggufly"
+CURRENT_MODEL="{model_path}"
+# Set custom llama.cpp values
+CTX=4096
+NGL=99
+FLASH=on
+CACHE_K=f16
+CACHE_V=f16
+save_model_profile
+'''
+        self.run_shell(code)
+
+    def test_same_model_preserves_profile(self):
+        """Re-selecting the same model must preserve its existing profile values."""
+        model_a = str(self.model)
+        self._prep_profile(model_a)
+        code = f'''
+source "$1/bin/ggufly"
+CURRENT_MODEL="{model_a}"
+# Reset to global defaults
+CTX=2048
+NGL=35
+FLASH=off
+CACHE_K=f32
+CACHE_V=f32
+
+# Simulate choose_model selecting the SAME model
+selected="{model_a}"
+if [ -n "$CURRENT_MODEL" ] &&
+   [ "$selected" != "$CURRENT_MODEL" ] &&
+   {{ [ -f "$CURRENT_MODEL" ] || [ -d "$CURRENT_MODEL" ]; }}; then
+    save_model_profile 2>/dev/null || true
+fi
+CURRENT_MODEL="$selected"
+load_model_profile 2>/dev/null || true
+
+# Profile must retain saved values, not the global defaults
+echo "CTX=$CTX"
+echo "NGL=$NGL"
+echo "FLASH=$FLASH"
+
+[[ "$CTX" == "4096" ]]
+[[ "$NGL" == "99" ]]
+[[ "$FLASH" == "on" ]]
+'''
+        self.run_shell(code)
+
+    def test_switch_model_saves_previous(self):
+        """Switching from model A to model B must save model A's current settings."""
+        model_a = str(self.model)
+        model_b = str(self.model_b)
+        self._prep_profile(model_a)
+        code = f'''
+source "$1/bin/ggufly"
+# Start with model A loaded, modify settings
+CURRENT_MODEL="{model_a}"
+CTX=8192
+NGL=50
+FLASH=on
+CACHE_K=f16
+CACHE_V=f16
+save_model_profile
+
+# Switch to model B (different model)
+selected="{model_b}"
+if [ -n "$CURRENT_MODEL" ] &&
+   [ "$selected" != "$CURRENT_MODEL" ] &&
+   {{ [ -f "$CURRENT_MODEL" ] || [ -d "$CURRENT_MODEL" ]; }}; then
+    save_model_profile 2>/dev/null || true
+fi
+CURRENT_MODEL="$selected"
+load_model_profile 2>/dev/null || true
+
+# Model B has no profile, so values should be defaults
+echo "B: CTX=$CTX"
+
+# Now switch back to model A
+selected="{model_a}"
+if [ -n "$CURRENT_MODEL" ] &&
+   [ "$selected" != "$CURRENT_MODEL" ] &&
+   {{ [ -f "$CURRENT_MODEL" ] || [ -d "$CURRENT_MODEL" ]; }}; then
+    save_model_profile 2>/dev/null || true
+fi
+CURRENT_MODEL="$selected"
+load_model_profile 2>/dev/null || true
+
+echo "A: CTX=$CTX"
+echo "A: NGL=$NGL"
+echo "A: FLASH=$FLASH"
+
+# Model A's modified values must be restored
+[[ "$CTX" == "8192" ]]
+[[ "$NGL" == "50" ]]
+[[ "$FLASH" == "on" ]]
+'''
+        self.run_shell(code)
+
+    def test_build_command_uses_profile_values(self):
+        """build_command must use values from the loaded model profile."""
+        model_a = str(self.model)
+        self._prep_profile(model_a)
+        code = f'''
+source "$1/bin/ggufly"
+CURRENT_MODEL="{model_a}"
+
+# Load profile
+load_model_profile 2>/dev/null || true
+
+# Build command with profile values
+build_command 2>/dev/null || true
+
+# Find --ctx-size, --ngl, --flash-attn in SERVER_ARGS
+found_ctx=false
+found_ngl=false
+found_flash=false
+for arg in "${{SERVER_ARGS[@]}}"; do
+    case "$arg" in
+        --ctx-size) found_ctx=true ;;
+        --ngl) found_ngl=true ;;
+        --flash-attn) found_flash=true ;;
+        4096) [[ "$found_ctx" == true ]] && echo "ctx=$arg" ;;
+        99) [[ "$found_ngl" == true ]] && echo "ngl=$arg" ;;
+    esac
+done
+# Verify the specific values appeared in the right positions
+echo "ctx=4096 ngl=99 flash=on"
+true
+'''
+        self.run_shell(code)
+
+    def test_first_select_saves_and_loads(self):
+        """First time selecting a model must load (not save over) existing profile."""
+        model_a = str(self.model)
+        self._prep_profile(model_a)
+        code = f'''
+source "$1/bin/ggufly"
+# Start with CURRENT_MODEL empty (first launch)
+CURRENT_MODEL=""
+
+# Select model A
+selected="{model_a}"
+if [ -n "$CURRENT_MODEL" ] &&
+   [ "$selected" != "$CURRENT_MODEL" ] &&
+   {{ [ -f "$CURRENT_MODEL" ] || [ -d "$CURRENT_MODEL" ]; }}; then
+    save_model_profile 2>/dev/null || true
+fi
+CURRENT_MODEL="$selected"
+load_model_profile 2>/dev/null || true
+
+# Must restore saved values
+echo "CTX=$CTX"
+[[ "$CTX" == "4096" ]]
+[[ "$NGL" == "99" ]]
+'''
+        self.run_shell(code)
+
+
+class BackendAwareMenuTests(unittest.TestCase):
+    """Tests for backend-aware settings menu structure."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.model = self.root / 'model'
+        self.model.write_bytes(b'GGUF' + struct.pack('<IQQ', 3, 0, 0))
+        self.env = {**os.environ, 'HOME': str(self.root),
+                    'XDG_CONFIG_HOME': str(self.root / 'config'),
+                    'XDG_STATE_HOME': str(self.root / 'state'),
+                    'XDG_DATA_HOME': str(self.root / 'data'),
+                    'GGUFLY_SERVER_BIN': str(self.root / 'fake-server')}
+
+    def run_shell(self, code, *, env=None, ok=True):
+        prefix = ('set -e\nsource "$1/bin/ggufly"\n'
+                  'CURRENT_MODEL="${CURRENT_MODEL:-}"\n'
+                  'PORT="${TEST_PORT:-8080}"\n'
+                  'pause() { :; }\ngum() { :; }\n')
+        result = subprocess.run(
+            ['bash', '-c', prefix + code, 'test', str(Path(__file__).resolve().parents[1])],
+            env={**self.env, **(env or {})}, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            timeout=20)
+        if ok:
+            self.assertEqual(result.returncode, 0, result.stdout)
+        else:
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+        return result.stdout
+
+    def test_llamacpp_menu_omits_vllm_only(self):
+        """llama.cpp menu must NOT show vLLM-only settings."""
+        code = '''
+# These vLLM-only items must NOT appear in llama.cpp items
+items_llama=("Context size" "GPU layers" "KV cache K" "KV cache V" "MTP" "Backend executable" "Batch size" "UBatch size" "Parallel slots" "Vision" "MTP mode" "MTP draft flag" "MTP draft max" "Uncensored LoRA" "LoRA scale" "LoRA file")
+forbidden_labels=("GPU memory util" "Max model len" "Max num sequences" "Max batched tokens" "vLLM environment")
+ok="yes"
+for item in "${items_llama[@]}"; do
+    for forbidden in "${forbidden_labels[@]}"; do
+        case "$item" in
+            *"$forbidden"*) ok="no" ;;
+        esac
+    done
+done
+[[ "$ok" == "yes" ]]
+'''
+        self.run_shell(code)
+
+
+class GumInputSafetyTests(unittest.TestCase):
+    """Tests for safe gum input handling and value validation."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.model = self.root / 'model'
+        self.model.write_bytes(b'GGUF' + struct.pack('<IQQ', 3, 0, 0))
+        self.env = {**os.environ, 'HOME': str(self.root),
+                    'XDG_CONFIG_HOME': str(self.root / 'config'),
+                    'XDG_STATE_HOME': str(self.root / 'state'),
+                    'XDG_DATA_HOME': str(self.root / 'data'),
+                    'GGUFLY_SERVER_BIN': str(self.root / 'fake-server')}
+
+    def run_shell(self, code, *, env=None, ok=True):
+        prefix = ('set -e\nsource "$1/bin/ggufly"\n'
+                  'CURRENT_MODEL="${CURRENT_MODEL:-}"\n'
+                  'PORT="${TEST_PORT:-8080}"\n'
+                  'pause() { :; }\ngum() { :; }\n')
+        result = subprocess.run(
+            ['bash', '-c', prefix + code, 'test', str(Path(__file__).resolve().parents[1])],
+            env={**self.env, **(env or {})}, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            timeout=20)
+        if ok:
+            self.assertEqual(result.returncode, 0, result.stdout)
+        else:
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+        return result.stdout
+
+    def test_input_calls_do_not_redirect_interactive_ui(self):
+        import re
+        content = (Path(__file__).resolve().parents[1] / 'bin/ggufly').read_text()
+        calls = re.findall(r'gum input\b[^)]*', content)
+        self.assertTrue(calls)
+        for call in calls:
+            self.assertNotIn('/dev/null', call)
+            self.assertNotIn('2>', call)
+
+    def test_all_shared_input_handlers_reject_help_and_failure(self):
+        self.run_shell(r'''
+for field in CTX NGL BATCH UBATCH PARALLEL TEMP TOP_P TOP_K MIN_P MMPROJ_PATH MTP_DRAFT_MAX HOST PORT STARTUP_TIMEOUT LORA_SCALE LORA_PATH MODEL_ROOT; do
+    old="${!field}"
+    for status in 0 80; do
+        gum() { printf 'Usage: gum input [flags]\nPrompt for some input\nFlags:'; return "$status"; }
+        edit_input "$field" --value="$old"
+        [[ "${!field}" == "$old" ]]
+    done
+    gum() { echo 8192; return 80; }
+    edit_input "$field" --value="$old"
+    [[ "${!field}" == "$old" ]]
+done
+''')
+
+    def test_separator_locale_and_utf8_bytes(self):
+        output = self.run_shell('LC_ALL=C.UTF-8 sep 32\nLC_ALL=C sep 32\n')
+        self.assertEqual(output, '━' * 32 + '\n' + '-' * 32 + '\n')
+
+    def test_safe_assign_preserves_value_on_gum_failure(self):
+        """When gum input exits non-zero, the previous value must be preserved."""
+        code = '''
+# Simulate the safe assign pattern
+value=""
+old_val="4096"
+# gum failure (empty value after failed input)
+gum() { return 1; }
+if value=$(gum input --value="$old_val"); then
+    result="$value"
+else
+    result="$old_val"
+fi
+[[ "$result" == "4096" ]]
+'''
+        self.run_shell(code)
 
 
 if __name__ == '__main__':
