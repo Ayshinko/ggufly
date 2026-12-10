@@ -21,6 +21,9 @@ CONFIG = DATA / "settings.json"
 DEFAULT_PROFILE = {"context": 4096, "gpu_layers": 99, "port": 8080}
 ENGINE_NAME = "llama-server.exe"
 RELEASES_URL = "https://github.com/ggml-org/llama.cpp/releases"
+PRISM_RELEASES_URL = "https://github.com/PrismML-Eng/llama.cpp/releases"
+PRISM_ENGINE = os.environ.get("GGUFLY_PRISM_ENGINE", "")
+BONSAI_TYPES = ("ptq1_0", "pq2_0", "q1_0")
 HTTP = build_opener(ProxyHandler({}))
 
 
@@ -43,6 +46,33 @@ def save_config(config):
     temp = DATA / f"settings.{os.getpid()}.tmp"
     temp.write_text(json.dumps(config, indent=2, ensure_ascii=False), encoding="utf-8")
     temp.replace(CONFIG)
+
+
+def model_engine(config, model):
+    profile = get_profile(config | {"model": model})
+    engine = profile.get("engine")
+    if engine and engine != "auto":
+        if Path(engine).is_file():
+            return Path(engine)
+        print(f"Configured engine not found: {engine}. Falling back to defaults.", flush=True)
+    if is_bonsai(model):
+        prism = Path(PRISM_ENGINE)
+        if PRISM_ENGINE and prism.is_file():
+            return prism
+        print("This Bonsai model needs the PrismML llama.cpp fork (PTQ1_0/PQ2_0)."
+              f" Download it from {PRISM_RELEASES_URL} and set the engine in settings"
+              " (or set GGUFLY_PRISM_ENGINE to its llama-server.exe).", flush=True)
+        return None
+    official = find_engine(config)
+    if official is None:
+        print(f"Official llama-server.exe not found. Download it from {RELEASES_URL}"
+              " (press D on the home screen), or set a path with G.", flush=True)
+    return official
+
+
+def is_bonsai(model):
+    match = re.search(r"-(ptq1_0|pq2_0|q1_0)(?:-|\.)", Path(model).name, re.IGNORECASE)
+    return match is not None
 
 
 def find_engine(config):
@@ -77,9 +107,9 @@ def get_profile(config):
 
 
 def start(config, profile):
-    engine = find_engine(config)
+    engine = model_engine(config, config["model"])
     if engine is None:
-        raise ValueError("llama-server.exe not found. Press D to download or G to set its path.")
+        raise ValueError("No engine for this model. See the message above: download llama.cpp (D) or set a path (G).")
     model = Path(config["model"])
     if not model.is_file():
         raise ValueError("Select a GGUF model first.")
@@ -95,8 +125,11 @@ def start(config, profile):
             raise ValueError(f"Local port {port} is in use. Choose another port in settings.") from error
     command = [
         str(engine), "-m", str(model), "--host", "127.0.0.1", "--port", str(port),
-        "-c", str(profile["context"]), "-ngl", str(profile["gpu_layers"]),
+        "-c", str(profile["context"]),
     ]
+    # "auto": no -ngl, so llama-server fits the layers to the free VRAM itself (a set -ngl turns its fitting off)
+    if profile.get("gpu_layers", "auto") != "auto":
+        command.extend(("-ngl", str(profile["gpu_layers"])))
     command.extend(extra_args(engine, profile))
     DATA.mkdir(parents=True, exist_ok=True)
     log = DATA / f"server-{time.time_ns()}.log"
@@ -134,7 +167,8 @@ class Option(NamedTuple):
 CACHE_TYPES = ("f16", "bf16", "f32", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1", "iq4_nl")
 OPTIONS = [
     Option("Runtime", "context", "Context size", "", (int, 0, 2097152)),
-    Option("Runtime", "gpu_layers", "GPU layers", "", (int, 0, 999)),
+    Option("Runtime", "gpu_layers", "GPU layers (or auto)", "", (int, 0, 999)),
+    Option("Runtime", "cpu_moe", "CPU MoE layers", "--n-cpu-moe", (int, 0, 1024)),
     Option("Runtime", "threads", "CPU threads", "--threads", (int, -1, 1024)),
     Option("Runtime", "flash", "Flash Attention", "--flash-attn", ("auto", "on", "off")),
     Option("Runtime", "batch", "Batch size", "--batch-size", (int, 1, 2097152)),
@@ -142,6 +176,7 @@ OPTIONS = [
     Option("Runtime", "parallel", "Parallel slots", "--parallel", (int, 1, 1024)),
     Option("Cache", "cache_k", "KV cache K type", "--cache-type-k", CACHE_TYPES),
     Option("Cache", "cache_v", "KV cache V type", "--cache-type-v", CACHE_TYPES),
+    Option("Cache", "kv_offload", "KV cache location (ram = system RAM)", "", ("gpu", "ram")),
     Option("Sampling", "temperature", "Temperature", "--temp", (float, 0, 10)),
     Option("Sampling", "top_p", "Top-P", "--top-p", (float, 0, 1)),
     Option("Sampling", "top_k", "Top-K", "--top-k", (int, 0, 2097152)),
@@ -151,11 +186,15 @@ OPTIONS = [
     Option("Generation", "output_tokens", "Maximum output tokens", "--predict", (int, -1, 2097152)),
     Option("Vision", "vision", "Vision projector mode", "", ("auto", "off")),
     Option("Vision", "projector", "Projector file", "--mmproj", "gguf"),
-    Option("MTP", "mtp", "Embedded MTP", "--spec-type", ("draft-mtp", "mtp")),
+    Option("Vision", "projector_device", "Projector on (cpu = system CPU)", "", ("gpu", "cpu")),
+    Option("MTP", "mtp", "Embedded MTP", "--spec-type", ("draft-mtp", "mtp", "draft-dspark")),
     Option("MTP", "draft_tokens", "Maximum draft tokens", "", (int, 1, 1024)),
+    Option("MTP", "draft_model", "Draft model file", "--spec-draft-model", "gguf"),
+    Option("MTP", "draft_gpu_layers", "Draft GPU layers", "--spec-draft-ngl", (int, 0, 999)),
     Option("LoRA", "lora", "LoRA file", "", "gguf"),
     Option("LoRA", "lora_scale", "LoRA scale", "", (float, 0, 100)),
     Option("Server", "port", "Local port", "", (int, 1024, 65535)),
+    Option("Engine", "engine", "Engine (or auto for global)", "", "engine"),
 ]
 ARROWS = {"H": "up", "P": "down", "G": "home", "O": "end", "S": "del", "K": "left", "M": "right"}
 INTERACTIVE = sys.stdin.isatty() and sys.stdout.isatty()
@@ -177,11 +216,19 @@ def extra_args(engine, profile):
             raise ValueError(f"{option.label} not found at {value}")
         args.extend((option.flag, str(value)))
 
+    # a switch with no value: ram keeps the KV cache in system RAM; gpu or unset passes nothing
+    if profile.get("kv_offload") == "ram":
+        args.append("--no-kv-offload")
+
     vision = profile.get("vision")
     if vision == "off":
         args.append("--no-mmproj")
     elif vision == "auto" and not profile.get("projector"):
         args.append("--mmproj-auto")
+
+    # a switch with no value: cpu runs the projector on the system CPU; gpu or unset passes nothing
+    if profile.get("projector_device") == "cpu" and vision != "off":
+        args.append("--no-mmproj-offload")
 
     lora = profile.get("lora")
     if lora:
@@ -225,9 +272,15 @@ def option_value(value):
 def edit_value(option, current):
     if option.values == "gguf":
         hint = "Enter the full path to a GGUF file."
+    elif option.values == "engine":
+        hint = "Full path to a llama-server.exe, or auto to use the global engine."
     elif isinstance(option.values[0], type):
         _, low, high = option.values
         hint = f"Enter a value from {low} to {high}."
+        if option.key == "gpu_layers":
+            hint += " Or auto: llama-server fits the layers to the free VRAM (-ngl is not passed)."
+        elif option.key == "cpu_moe":
+            hint += " MoE models: the experts of the first N layers stay on the CPU, the rest on the GPU."
     else:
         hint = "Choices  " + " / ".join(option.values)
     frame([f"GGUFly  /  Edit {option.label}", f"Current value  {option_value(current)}", hint,
@@ -237,6 +290,15 @@ def edit_value(option, current):
         return current
     if option.values == "gguf":
         return gguf_path(value)
+    if option.values == "engine":
+        if value.lower() in ("auto", "a"):
+            return "auto"
+        exe = path_input(value)
+        if exe.name.lower() != ENGINE_NAME or not exe.is_file():
+            raise ValueError(f"llama-server.exe not found at {exe}")
+        return str(exe)
+    if option.key == "gpu_layers" and value.lower() == "auto":
+        return "auto"
     if isinstance(option.values[0], type):
         convert, low, high = option.values
         number = convert(value.replace(",", "."))
@@ -484,6 +546,10 @@ class Manager:
                     value = draft.get(field)
                     if key == "enter":
                         value = edit_value(option, value)
+                    elif option.values == "engine":
+                        choices = (None, "auto")
+                        current = choices.index(value) if value in choices else 0
+                        value = choices[(current + (1 if key == "right" else -1)) % len(choices)]
                     elif isinstance(option.values, tuple) and isinstance(option.values[0], str):
                         choices = (None, *option.values)
                         current = choices.index(value) if value in choices else 0
@@ -579,8 +645,8 @@ class Manager:
         notice = ""
         last_screen = None
         while True:
-            engine = find_engine(self.config)
             item = self.items[self.cursor] if self.items else None
+            engine = model_engine(self.config, item[1]) if item else find_engine(self.config)
             top = ["GGUFly Windows  /  llama.cpp", self.status(),
                    f"Engine  {engine or 'llama-server.exe not found · G Set path / D Download'}",
                    f"Model folder  {self.config['directory']}", ""]

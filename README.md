@@ -12,6 +12,10 @@ In settings, use **↑/↓** to select a parameter and **Enter** to edit it. Use
 
 Settings include context size, GPU layers, CPU threads, Flash Attention, batch and microbatch sizes, parallel slots, KV cache types, sampling, reasoning budget, maximum output tokens, vision projector, MTP, LoRA, and the local port. **Engine default** lets llama.cpp choose the value. MTP, vision, and some advanced settings require engine and model support.
 
+Set **GPU layers** to `auto` to let llama-server fit the layers to free VRAM (`-ngl` is not passed). **CPU MoE layers** keeps the experts of the first N layers of a MoE model on the CPU (`--n-cpu-moe`). **KV cache location** `ram` keeps the KV cache in system RAM (`--no-kv-offload`). **Projector on** `cpu` runs the vision projector on the CPU (`--no-mmproj-offload`). The MTP section also offers `draft-dspark` with a **Draft model file** (`--spec-draft-model`) and **Draft GPU layers** (`--spec-draft-ngl`).
+
+Each model can use its own engine: set **Engine** in its settings to the full path of a `llama-server.exe`, or `auto` for the global engine. Bonsai models (`PTQ1_0`, `PQ2_0`, `Q1_0` in the file name) need the [PrismML llama.cpp fork](https://github.com/PrismML-Eng/llama.cpp/releases). GGUFly selects it automatically when the environment variable `GGUFLY_PRISM_ENGINE` points to the fork's `llama-server.exe`, for example `setx GGUFLY_PRISM_ENGINE "C:\llama.cpp-prism\llama-server.exe"` (reopen the terminal afterwards). Otherwise set the Bonsai model's **Engine** to that path.
+
 To upgrade, extract the new engine into a separate folder. Press **X** to stop the server, then **G**, then **Enter** to set the new path. If you manage the engine through `PATH`, press **A** on the Engine screen to switch back to automatic detection.
 
 [Official llama.cpp releases](https://github.com/ggml-org/llama.cpp/releases)
